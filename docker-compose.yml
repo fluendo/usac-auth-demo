@@ -1,0 +1,34 @@
+#!/usr/bin/env -S sh -c 'exec docker compose -f "$0" "$@"'
+
+x-common: &common
+    build:
+      context: .
+    image: usac-auth-demo
+    ipc: host
+    privileged: true
+    devices:
+      - /dev:/dev
+    environment:
+      - DISPLAY=${DISPLAY}
+      - XAUTHORITY=${XAUTHORITY}
+      - GST_DEBUG=${GST_DEBUG:-2}
+      - GDK_DEBUG=gl-disable
+      - GSK_RENDERER=cairo
+      - NO_AT_BRIDGE=1
+      - GTK_A11Y=none
+      - PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native
+    volumes:
+      - ${XAUTHORITY}:${XAUTHORITY}:ro
+      - ${XDG_RUNTIME_DIR}:${XDG_RUNTIME_DIR}
+      - ${FLU_CERTIFICATES_DIR:-/tmp/usac-certs-source}:/tmp/usac-certs-source
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ./:/devel
+
+services:
+  player:
+    <<: *common
+    # command: bash
+
+  recorder:
+    <<: *common
+    # command: bash
