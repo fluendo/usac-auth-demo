@@ -1,2 +1,7 @@
 target
+media/*
+!media/.gitkeep
+.run/*
+!.run/.gitkeep
+AGENTS.md
 plan.md

@@ -1,6 +1,13 @@
 [package]
-name = "master"
+name = "usac-auth-demo"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+gdk = { package = "gdk4", git = "https://github.com/gtk-rs/gtk4-rs", branch = "main", features = ["v4_10"] }
+glib = { git = "https://github.com/gtk-rs/gtk-rs-core", branch = "main" }
+gst = { package = "gstreamer", git = "https://gitlab.freedesktop.org/gstreamer/gstreamer-rs", branch = "main" }
+gtk = { package = "gtk4", git = "https://github.com/gtk-rs/gtk4-rs", branch = "main", features = ["v4_10"] }
+libc = "0.2"

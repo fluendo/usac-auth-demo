@@ -85,15 +85,16 @@ RUN meson setup build --prefix=/usr/local --buildtype=release    \
     && ldconfig                                                  \
     && if [ ${CLEAN_ARTIFACTS} = 1 ]; then rm -rf build; fi      ;
 
-# FIXME: remove this and use usac branch in the future
-# gst-plugins-rs  with generic gkt
-ADD https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git \
-        /opt/gstreamer/gst-plugins-rs
-WORKDIR /opt/gstreamer/gst-plugins-rs
+# gst-plugins-rs with generic gkt
+ADD https://github.com/fluendo/gst-plugins-rs.git#usac-authenticity \
+        /opt/fluendo/gst-plugins-rs
+WORKDIR /opt/fluendo/gst-plugins-rs
 RUN cargo build --release                                    \
         -p gst-plugin-gtk4                                   \
+        -p gst-plugin-audiomediaauth                         \
     && cp                                                    \
         target/release/libgstgtk4.so                         \
+        target/release/libgstaudiomediaauth.so               \
         /usr/local/lib/x86_64-linux-gnu/gstreamer-1.0/       \
     && if [ ${CLEAN_ARTIFACTS} = 1 ]; then rm -rf target; fi ;
 
@@ -111,7 +112,7 @@ RUN if [ ${DEVELOPER_TOOLS} = 1 ]; then                                         
     fi                                                                                   ;
 
 # Bake dependencies in this layer for faster recompilations on changed files
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src                            \
     && echo "fn main() {}" > src/main.rs \
     && cargo build --release             ;

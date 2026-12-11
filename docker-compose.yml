@@ -11,18 +11,25 @@ x-common: &common
     environment:
       - DISPLAY=${DISPLAY}
       - XAUTHORITY=${XAUTHORITY}
-      - GST_DEBUG=${GST_DEBUG:-2}
+      - GST_DEBUG=${GST_DEBUG:-2,usac*:4}
       - GDK_DEBUG=gl-disable
       - GSK_RENDERER=cairo
       - NO_AT_BRIDGE=1
       - GTK_A11Y=none
+      - GSETTINGS_BACKEND=memory
       - PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native
+      - USAC_MEDIA_DIR=/devel/media
+      - USAC_CONTROL_DIR=/run/usac
     volumes:
       - ${XAUTHORITY}:${XAUTHORITY}:ro
       - ${XDG_RUNTIME_DIR}:${XDG_RUNTIME_DIR}
       - ${FLU_CERTIFICATES_DIR:-/tmp/usac-certs-source}:/tmp/usac-certs-source
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - ./:/devel
+      - ./:/devel                            # live changes shared
+      - ./.run:/run/usac                     # descriptors for AI to interact with GUI
+      - cargo-registry:/root/.cargo/registry # faster rebuilds on worktree setups
+      - cargo-git:/root/.cargo/git
+      - cargo-target:/devel/target
 
 services:
   player:
@@ -31,4 +38,11 @@ services:
 
   recorder:
     <<: *common
-    # command: bash
+    profiles: ["recorder"]  # exclude from `docker compose up`
+    # FIXME tricky if not volume'd in the future
+    entrypoint: ["/devel/recorder/recorder.sh"]
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  cargo-target:
