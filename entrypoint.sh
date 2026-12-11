@@ -2,7 +2,7 @@
 set -e
 
 interactive=false
-developer=true  # FIXME set to false or inherit from env/compose
+developer=false
 args=()
 for arg in "$@"; do
     case "$arg" in
