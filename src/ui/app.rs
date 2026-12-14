@@ -1098,22 +1098,41 @@ fn log_settled(key: &'static str, value: f64) {
     });
 }
 
+/// Embedded wordmark, scaled to `height` px with its aspect preserved.
+/// Embedded rather than loaded from disk: the working directory differs between
+/// developer mode (`/devel`) and the baked binary (`/root/usac-demo`).
+fn brand_logo(bytes: &'static [u8], height: i32) -> gtk::Picture {
+    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_static(bytes))
+        .expect("embedded brand logo is a valid texture");
+    let width = (texture.width() as f64 * height as f64 / texture.height() as f64).round() as i32;
+    let picture = gtk::Picture::for_paintable(&texture);
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_size_request(width, height);
+    picture
+}
+
 fn build_header(settings: &gtk::MenuButton) -> gtk::CenterBox {
     let header = gtk::CenterBox::new();
     header.add_css_class("header");
 
     let left = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let fraunhofer = gtk::Label::builder()
-        .label("Fraunhofer HHI")
-        .css_classes(["brand-mark"])
-        .build();
+    let fraunhofer = brand_logo(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/logo-hhi-128.png"
+        )),
+        28,
+    );
     let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
     sep.add_css_class("brand-sep");
     sep.set_size_request(1, 22);
-    let fluendo = gtk::Label::builder()
-        .label("fluendo")
-        .css_classes(["brand-accent"])
-        .build();
+    let fluendo = brand_logo(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/logo-fluendo-128.png"
+        )),
+        34,
+    );
     left.append(&fraunhofer);
     left.append(&sep);
     left.append(&fluendo);

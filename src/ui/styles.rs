@@ -2,8 +2,6 @@ const CSS: &str = r#"
 window { background-color: #f3f6fa; color: #1b2430; }
 
 .header { background-color: #ffffff; border-bottom: 1px solid #e3e9f0; padding: 10px 24px; }
-.brand-mark { font-size: 15px; font-weight: 800; color: #1b2430; }
-.brand-accent { font-size: 16px; font-weight: 800; color: #1a63f4; }
 .brand-sep { background-color: #dde4ec; min-width: 1px; min-height: 22px; }
 .header-title { font-size: 11px; font-weight: 700; color: #8b96a6; letter-spacing: 1.5px; }
 .live-dot { background-color: #1a63f4; border-radius: 99px; min-width: 8px; min-height: 8px; }
@@ -64,7 +62,7 @@ button:active { background-color: #e2e9f2; }
 
 .tamper-label { font-size: 13px; color: #1b2430; }
 .settings-gear { color: #7b8794; padding: 0; min-width: 0; min-height: 0; border: none; background: none; background-color: transparent; background-image: none; box-shadow: none; }
-.settings-gear > button { font-size: 13px; color: #7b8794; padding: 0; min-width: 0; min-height: 0; border: none; border-radius: 0; background: none; background-color: transparent; background-image: none; box-shadow: none; }
+.settings-gear > button { font-size: 18px; color: #7b8794; padding: 0; margin: 0; min-width: 22px; min-height: 22px; border: none; border-radius: 4px; background: none; background-color: transparent; background-image: none; box-shadow: none; }
 .settings-gear > button:hover { color: #4b5563; background: none; background-color: transparent; background-image: none; box-shadow: none; }
 .settings-gear arrow { -gtk-icon-source: none; }
 .settings-entry { min-width: 52px; font-size: 12px; }
