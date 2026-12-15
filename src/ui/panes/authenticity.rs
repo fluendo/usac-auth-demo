@@ -91,25 +91,28 @@ impl StreamCard {
         card
     }
 
-    /// One verifier structure: each pill comes from its own status field, the
-    /// certificate from its own, and everything else goes to the tooltip.
-    fn set_structure(&self, st: &gst::Structure, status_field: &str, note: &str) {
-        let own_status = str_field(st, status_field);
-        let c2pa_status = str_field(st, "c2pa-status");
-        self.own.set(Tone::from_state(&own_status));
-        self.c2pa.set(Tone::from_state(&c2pa_status));
+    /// One verifier result: each pill comes from its own status, the
+    /// certificate and error go to the tooltip together with `note`.
+    fn show_result(
+        &self,
+        own_status: &str,
+        c2pa_status: &str,
+        certificate: &str,
+        error: &str,
+        note: &str,
+    ) {
+        self.own.set(Tone::from_state(own_status));
+        self.c2pa.set(Tone::from_state(c2pa_status));
 
         let mut lines = vec![
-            format!("mediaauth: {}", or_wait(&own_status)),
-            format!("c2pa: {}", or_wait(&c2pa_status)),
+            format!("mediaauth: {}", or_wait(own_status)),
+            format!("c2pa: {}", or_wait(c2pa_status)),
         ];
-        let certificate = str_field(st, "certificate-status");
         if !certificate.is_empty() {
             lines.push(format!("certificate: {certificate}"));
         }
-        let error = str_field(st, "error");
         if !error.is_empty() {
-            lines.push(error);
+            lines.push(error.to_string());
         }
         if !note.is_empty() {
             lines.push(note.to_string());
@@ -287,7 +290,7 @@ impl ManifestGroup {
     }
 }
 
-pub struct Provenance {
+pub struct Authenticity {
     pub root: gtk::Box,
     audio: StreamCard,
     video: StreamCard,
@@ -296,7 +299,7 @@ pub struct Provenance {
     audio_manifest: ManifestGroup,
 }
 
-impl Provenance {
+impl Authenticity {
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("panel");
@@ -351,61 +354,46 @@ impl Provenance {
         self.uid.reset();
     }
 
-    /// Feed an audio C2PA verifier structure into the audio card, UUID card
-    /// and manifest block. `note` is extra context for the tooltip only.
-    pub fn update_audio(&self, st: &gst::Structure, note: &str) {
-        self.audio.set_structure(st, "mediaauth-status", note);
-        self.set_uid(false, st);
-        self.update_manifest(&self.audio_manifest, st);
+    pub fn show_audio_result(
+        &self,
+        own_status: &str,
+        c2pa_status: &str,
+        certificate: &str,
+        error: &str,
+        note: &str,
+    ) {
+        self.audio
+            .show_result(own_status, c2pa_status, certificate, error, note);
     }
 
-    /// Feed a video C2PA verifier structure into the video card, UUID card
-    /// and manifest block.
-    pub fn update_video(&self, st: &gst::Structure) {
-        self.video.set_structure(st, "dsc-status", "");
-        self.set_uid(true, st);
-        self.update_manifest(&self.video_manifest, st);
+    pub fn show_video_result(
+        &self,
+        own_status: &str,
+        c2pa_status: &str,
+        certificate: &str,
+        error: &str,
+    ) {
+        self.video
+            .show_result(own_status, c2pa_status, certificate, error, "");
     }
 
-    /// The audio verifier's signature-only structure carries the content UUID;
-    /// its C2PA sibling carries the verdict and position.
-    pub fn update_audio_uuid(&self, st: &gst::Structure) {
-        self.set_uid(false, st);
+    pub fn show_audio_manifest(&self, title: &str, source: &str, signer: &str) {
+        self.audio_manifest
+            .set(&or_dash(title), &or_dash(source), &or_dash(signer));
     }
 
-    fn set_uid(&self, video: bool, st: &gst::Structure) {
-        let uid = first_field(st, &["content-uuid", "content-uid"]);
-        if !uid.is_empty() {
-            self.uid.set(video, &uid);
-        }
+    pub fn show_video_manifest(&self, title: &str, source: &str, signer: &str) {
+        self.video_manifest
+            .set(&or_dash(title), &or_dash(source), &or_dash(signer));
     }
 
-    fn update_manifest(&self, manifest: &ManifestGroup, st: &gst::Structure) {
-        let title = str_field(st, "c2pa-manifest-title");
-        let source = first_field(
-            st,
-            &["c2pa-provenance", "dsci-key-source-uri", "auth-source-uri"],
-        );
-        let signer = str_field(st, "c2pa-signer");
-        // Always refresh: a manifest field can legitimately be empty, and the
-        // row shows an em dash rather than keeping a stale value.
-        manifest.set(&or_dash(&title), &or_dash(&source), &or_dash(&signer));
+    pub fn show_audio_uid(&self, uid: &str) {
+        self.uid.set(false, uid);
     }
-}
 
-fn str_field(st: &gst::Structure, name: &str) -> String {
-    st.get::<String>(name).unwrap_or_default()
-}
-
-/// First non-empty field among `names`; `[]` and `{}` count as empty.
-fn first_field(st: &gst::Structure, names: &[&str]) -> String {
-    for name in names {
-        let value = str_field(st, name);
-        if !value.is_empty() && value != "[]" && value != "{}" {
-            return value;
-        }
+    pub fn show_video_uid(&self, uid: &str) {
+        self.uid.set(true, uid);
     }
-    String::new()
 }
 
 /// Absorbs spare vertical space so the pane's units flex apart instead of
@@ -518,26 +506,4 @@ fn set_if_changed(label: &gtk::Label, text: &str) {
 
 fn or_wait(status: &str) -> &str {
     if status.is_empty() { "waiting" } else { status }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn first_field_skips_empty_spellings_and_falls_back() {
-        gst::init().unwrap();
-        let st = gst::Structure::builder("test")
-            .field("c2pa-provenance", "[]")
-            .field("dsci-key-source-uri", "{}")
-            .field("auth-source-uri", "https://source.example")
-            .build();
-        assert_eq!(
-            first_field(
-                &st,
-                &["c2pa-provenance", "dsci-key-source-uri", "auth-source-uri"]
-            ),
-            "https://source.example"
-        );
-    }
 }

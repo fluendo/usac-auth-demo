@@ -18,11 +18,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use crate::args::Args;
-use crate::categories::CONTROL;
 use crate::persistence::{
     LEVEL_BAR_GAP_RANGE, LEVEL_BAR_MS_RANGE, LEVEL_CAP_RANGE, LEVEL_GAIN_RANGE,
 };
+use crate::{Args, CONTROL};
 
 /// The graph option a `restore` command names.
 #[derive(Debug, Clone, Copy, PartialEq)]

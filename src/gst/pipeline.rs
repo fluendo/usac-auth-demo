@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::categories::{AUTH, USAC};
 use crate::gst::tamper::{self, TamperState};
+use crate::{AUTH, USAC};
 
 const AUDIO_VERIFIER: &str = "audiomediaauthverifier";
 const VIDEO_VERIFIER: &str = "dscverifier";
@@ -55,7 +55,7 @@ const AUDIO_C2PA_VERIFICATION: &str = "audiomediaauth-c2pa-verification-result";
 const DSC_VERIFICATION: &str = "dsc-verification-result";
 const DSC_C2PA_VERIFICATION: &str = "dsc-c2pa-verification-result";
 
-pub enum PlayerEvent {
+pub enum PipelineEvent {
     AudioUuid(gst::Structure),
     Audio(gst::Structure),
     Video(gst::Structure),
@@ -68,7 +68,7 @@ pub enum PlayerEvent {
     Error(String),
 }
 
-pub struct Player {
+pub struct Pipeline {
     pipeline: gst::Pipeline,
     video_sink: gst::Element,
     volume: gst::Element,
@@ -86,7 +86,7 @@ pub struct Player {
     prerolled: AtomicBool,
 }
 
-impl Player {
+impl Pipeline {
     /// Fixed `filesrc ! qtdemux` pipeline with H.265 video and USAC audio.
     ///
     /// playbin3 is not used: its `audio-filter`/`video-filter` sit after the
@@ -334,7 +334,7 @@ impl Player {
         (width > 0 && height > 0).then_some((width, height))
     }
 
-    pub fn pop_events(&self) -> Vec<PlayerEvent> {
+    pub fn pop_events(&self) -> Vec<PipelineEvent> {
         let mut events = Vec::new();
         let Some(bus) = self.pipeline.bus() else {
             return events;
@@ -342,7 +342,7 @@ impl Player {
 
         while let Some(message) = bus.pop() {
             match message.view() {
-                gst::MessageView::Eos(..) => events.push(PlayerEvent::Eos),
+                gst::MessageView::Eos(..) => events.push(PipelineEvent::Eos),
                 gst::MessageView::Error(err) => {
                     let debug = err.debug().unwrap_or_default().trim().to_string();
                     let text = if debug.is_empty() {
@@ -350,7 +350,7 @@ impl Player {
                     } else {
                         format!("{} ({debug})", err.error())
                     };
-                    events.push(PlayerEvent::Error(text));
+                    events.push(PipelineEvent::Error(text));
                 }
                 gst::MessageView::AsyncDone(..) => {
                     let prerolled = matches!(
@@ -366,10 +366,10 @@ impl Player {
                     );
                     if prerolled && wants_playing {
                         if let Err(error) = self.pipeline.set_state(gst::State::Playing) {
-                            events.push(PlayerEvent::Error(format!("playing: {error}")));
+                            events.push(PipelineEvent::Error(format!("playing: {error}")));
                         }
                     }
-                    events.push(PlayerEvent::Prerolled {
+                    events.push(PipelineEvent::Prerolled {
                         has_video: self.video_seen.load(Ordering::SeqCst),
                         duration: self.duration(),
                     });
@@ -396,7 +396,7 @@ impl Player {
     }
 }
 
-impl Drop for Player {
+impl Drop for Pipeline {
     fn drop(&mut self) {
         self.stop();
     }
@@ -430,15 +430,15 @@ impl VideoRate {
     }
 }
 
-fn element_event(st: gst::Structure) -> Option<PlayerEvent> {
+fn element_event(st: gst::Structure) -> Option<PipelineEvent> {
     match st.name().as_str() {
-        AUDIO_VERIFICATION => Some(PlayerEvent::AudioUuid(st)),
-        AUDIO_C2PA_VERIFICATION => Some(PlayerEvent::Audio(st)),
-        DSC_C2PA_VERIFICATION => Some(PlayerEvent::Video(st)),
+        AUDIO_VERIFICATION => Some(PipelineEvent::AudioUuid(st)),
+        AUDIO_C2PA_VERIFICATION => Some(PipelineEvent::Audio(st)),
+        DSC_C2PA_VERIFICATION => Some(PipelineEvent::Video(st)),
         // Signature-only video result: its C2PA sibling carries the same
         // verdict plus the manifest data.
         DSC_VERIFICATION => None,
-        "level" => Some(PlayerEvent::Level(st)),
+        "level" => Some(PipelineEvent::Level(st)),
         _ => None,
     }
 }
@@ -496,18 +496,27 @@ mod tests {
     fn element_event_classifies_bus_structures() {
         gst::init().unwrap();
         let audio = gst::Structure::builder(AUDIO_C2PA_VERIFICATION).build();
-        assert!(matches!(element_event(audio), Some(PlayerEvent::Audio(_))));
+        assert!(matches!(
+            element_event(audio),
+            Some(PipelineEvent::Audio(_))
+        ));
         let uid = gst::Structure::builder(AUDIO_VERIFICATION).build();
         assert!(matches!(
             element_event(uid),
-            Some(PlayerEvent::AudioUuid(_))
+            Some(PipelineEvent::AudioUuid(_))
         ));
         let video = gst::Structure::builder(DSC_C2PA_VERIFICATION).build();
-        assert!(matches!(element_event(video), Some(PlayerEvent::Video(_))));
+        assert!(matches!(
+            element_event(video),
+            Some(PipelineEvent::Video(_))
+        ));
         let signature = gst::Structure::builder(DSC_VERIFICATION).build();
         assert!(element_event(signature).is_none());
         let level = gst::Structure::builder("level").build();
-        assert!(matches!(element_event(level), Some(PlayerEvent::Level(_))));
+        assert!(matches!(
+            element_event(level),
+            Some(PipelineEvent::Level(_))
+        ));
         let unrelated = gst::Structure::builder("qtdemux-stats").build();
         assert!(element_event(unrelated).is_none());
     }

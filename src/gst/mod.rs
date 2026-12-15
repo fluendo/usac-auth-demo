@@ -1,2 +1,2 @@
-pub mod player;
+pub mod pipeline;
 pub mod tamper;

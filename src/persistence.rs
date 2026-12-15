@@ -12,7 +12,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-use crate::args::Args;
+use crate::Args;
 use crate::control::Control;
 
 /// Defaults when `player.state` is missing or partial, and what the gear
@@ -149,7 +149,7 @@ impl PlayerState {
 
         state.save().context("writing player state")?;
         gst::info!(
-            crate::categories::CONTROL,
+            crate::CONTROL,
             "state {} volume={} gain={} bar={}",
             state.path.display(),
             state.volume,

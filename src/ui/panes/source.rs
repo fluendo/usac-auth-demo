@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use std::path::Path;
 
-pub struct SourceCard {
+pub struct Source {
     pub root: gtk::Box,
     pub entry: gtk::Entry,
     pub browse: gtk::Button,
@@ -10,7 +10,7 @@ pub struct SourceCard {
     pub meta: gtk::Label,
 }
 
-impl SourceCard {
+impl Source {
     pub fn new(media_dir: &Path) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_css_classes(&["card", "card-tight"]);

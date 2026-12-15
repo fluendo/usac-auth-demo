@@ -1,0 +1,233 @@
+//! GStreamer bus structures and pipeline events -> UI state.
+//!
+//! Everything here receives raw `gst::Structure`s from the pipeline; widget
+//! construction and drawing live in the sibling modules.
+
+use crate::gst::pipeline::PipelineEvent;
+use crate::ui::app::PlayerUi;
+use crate::ui::panes::timeline::fmt_time;
+use crate::{AUTH, USAC};
+
+pub(super) fn handle_event(ui: &PlayerUi, event: PipelineEvent) {
+    match event {
+        PipelineEvent::AudioUuid(st) => {
+            let uid = first_field(&st, &["content-uuid", "content-uid"]);
+            if !uid.is_empty() {
+                ui.authenticity.show_audio_uid(&uid);
+            }
+        }
+        PipelineEvent::Audio(st) => update_audio(ui, &st),
+        PipelineEvent::Video(st) => update_video(ui, &st),
+        PipelineEvent::Level(st) => update_level(ui, &st),
+        PipelineEvent::Prerolled {
+            has_video,
+            duration,
+        } => {
+            let file_open = ui.current_path.borrow().is_some();
+            if !has_video && file_open {
+                ui.close_pipeline();
+                ui.source
+                    .set_error("This file has no video stream. Pick a video file.");
+                *ui.current_path.borrow_mut() = None;
+                return;
+            }
+            if let Some(duration) = duration {
+                ui.set_duration(duration.nseconds());
+            }
+            ui.meta_dirty.set(true);
+        }
+        PipelineEvent::Eos => {
+            let live = ui
+                .pipeline
+                .borrow()
+                .as_ref()
+                .map(|pipeline| pipeline.is_live())
+                .unwrap_or(false);
+            if live {
+                gst::info!(USAC, "end of stream");
+                ui.set_playing(false);
+                return;
+            }
+
+            // Loop by reopening: a fresh pipeline restarts the verifiers
+            // and the video sink, which a seek does not. autoplay, volume,
+            // mute and tamper are reapplied by attach_pipeline.
+            let path = ui.current_path.borrow().clone();
+            match path {
+                Some(path) => {
+                    gst::info!(USAC, "end of stream, reopening {}", path.display());
+                    ui.reset_timeline();
+                    ui.open_file(path, true);
+                }
+                None => {
+                    gst::info!(USAC, "end of stream");
+                    ui.set_playing(false);
+                }
+            }
+        }
+        PipelineEvent::Error(err) => {
+            gst::error!(USAC, "playback error: {err}");
+            ui.close_pipeline();
+            *ui.current_path.borrow_mut() = None;
+            ui.timeline.forget_seq();
+            ui.player.current.set_text("00:00");
+            let message = if err.contains("not-negotiated") || err.contains("only USAC (42)") {
+                "Unsupported media: this demo only plays H.265 video with USAC audio".to_string()
+            } else {
+                err
+            };
+            ui.source.set_error(&message);
+        }
+    }
+}
+
+fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
+    let (Ok(start_ns), Ok(end_ns)) = (st.get::<u64>("start-pts"), st.get::<u64>("end-pts")) else {
+        return;
+    };
+    if end_ns <= start_ns {
+        return;
+    }
+    ui.meta_dirty.set(true);
+
+    // A verdict can be posted after the pass that produced it was replaced
+    // (loop restart, seek). Drop anything that does not belong to the
+    // current pass instead of adding stale spans.
+    let now = ui
+        .animated_position_ns()
+        .unwrap_or_else(|| ui.playhead.position_ns());
+    if end_ns.abs_diff(now) > 2_000_000_000 {
+        gst::debug!(
+            USAC,
+            "dropping stale segment end_ms={} playhead_ms={}",
+            end_ns / 1_000_000,
+            now / 1_000_000
+        );
+        return;
+    }
+
+    let status = st.get::<String>("mediaauth-status").unwrap_or_default();
+    let verified = status == "valid";
+    let tampered = !verified && !status.is_empty();
+    ui.timeline
+        .add_segment(start_ns, end_ns, verified, tampered);
+    let (verified_count, total) = ui.timeline.counts();
+    let note = match ui.timeline.last_tampered_range() {
+        Some((start, end)) if tampered => format!(
+            "{} - {} · {verified_count} of {total} verified",
+            fmt_time(start),
+            fmt_time(end)
+        ),
+        _ => format!("{verified_count} of {total} segments verified"),
+    };
+    let start_ms = start_ns / 1_000_000;
+    let end_ms = end_ns / 1_000_000;
+    let playhead_ms = ui.playhead.position_ns() / 1_000_000;
+    gst::info!(
+        AUTH,
+        "segment stream=audio start_ms={start_ms} end_ms={end_ms} playhead_ms={playhead_ms} latency_ms={} seq_ms={} mediaauth={} c2pa={}",
+        playhead_ms as i64 - end_ms as i64,
+        ui.timeline.seq_ns() / 1_000_000,
+        status,
+        st.get::<String>("c2pa-status").unwrap_or_default()
+    );
+    let uid = first_field(st, &["content-uuid", "content-uid"]);
+    if !uid.is_empty() {
+        ui.authenticity.show_audio_uid(&uid);
+    }
+    ui.authenticity.show_audio_result(
+        &status,
+        &str_field(st, "c2pa-status"),
+        &str_field(st, "certificate-status"),
+        &str_field(st, "error"),
+        &note,
+    );
+    ui.authenticity.show_audio_manifest(
+        &str_field(st, "c2pa-manifest-title"),
+        &source_field(st),
+        &str_field(st, "c2pa-signer"),
+    );
+}
+
+fn update_video(ui: &PlayerUi, st: &gst::Structure) {
+    ui.meta_dirty.set(true);
+    gst::info!(
+        AUTH,
+        "segment stream=video dsc={} c2pa={} cert={} error={}",
+        st.get::<String>("dsc-status").unwrap_or_default(),
+        st.get::<String>("c2pa-status").unwrap_or_default(),
+        st.get::<String>("certificate-status").unwrap_or_default(),
+        st.get::<String>("error").unwrap_or_default()
+    );
+    let uid = first_field(st, &["content-uuid", "content-uid"]);
+    if !uid.is_empty() {
+        ui.authenticity.show_video_uid(&uid);
+    }
+    ui.authenticity.show_video_result(
+        &str_field(st, "dsc-status"),
+        &str_field(st, "c2pa-status"),
+        &str_field(st, "certificate-status"),
+        &str_field(st, "error"),
+    );
+    ui.authenticity.show_video_manifest(
+        &str_field(st, "c2pa-manifest-title"),
+        &source_field(st),
+        &str_field(st, "c2pa-signer"),
+    );
+}
+
+fn update_level(ui: &PlayerUi, st: &gst::Structure) {
+    let Ok(rms) = st.get::<gst::glib::ValueArray>("rms") else {
+        return;
+    };
+    let Some(db) = rms.get(0).and_then(|value| value.get::<f64>().ok()) else {
+        return;
+    };
+    let pts_ns = st.get::<u64>("timestamp").unwrap_or(0);
+    if !ui.playhead.on_level(pts_ns) {
+        return;
+    }
+    let amp = if db <= -60.0 {
+        0.0
+    } else {
+        10f64.powf(db / 20.0)
+    };
+    ui.timeline.push_level(pts_ns, amp);
+}
+
+fn str_field(st: &gst::Structure, name: &str) -> String {
+    st.get::<String>(name).unwrap_or_default()
+}
+
+fn first_field(st: &gst::Structure, names: &[&str]) -> String {
+    for name in names {
+        let value = str_field(st, name);
+        if !value.is_empty() && value != "[]" && value != "{}" {
+            return value;
+        }
+    }
+    String::new()
+}
+
+fn source_field(st: &gst::Structure) -> String {
+    first_field(
+        st,
+        &["c2pa-provenance", "dsci-key-source-uri", "auth-source-uri"],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_field_skips_empty_spellings_and_falls_back() {
+        gst::init().unwrap();
+        let st = gst::Structure::builder("test")
+            .field("c2pa-provenance", "[]")
+            .field("dsci-key-source-uri", "{}")
+            .field("auth-source-uri", "https://source.example")
+            .build();
+        assert_eq!(source_field(&st), "https://source.example");
+    }
+}

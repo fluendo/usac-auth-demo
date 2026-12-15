@@ -1,6 +1,5 @@
 pub mod app;
-pub mod provenance;
-pub mod source;
+pub mod gst_events;
+pub mod panes;
+pub mod playhead;
 pub mod styles;
-pub mod timeline;
-pub mod transport;

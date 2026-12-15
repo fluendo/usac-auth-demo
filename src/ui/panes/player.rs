@@ -1,6 +1,6 @@
 use gtk::prelude::*;
 
-pub struct Transport {
+pub struct Player {
     pub root: gtk::Box,
     pub video_box: gtk::Box,
     pub play: gtk::ToggleButton,
@@ -16,7 +16,7 @@ pub struct Transport {
     pub audio_chip: gtk::Label,
 }
 
-impl Transport {
+impl Player {
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.add_css_class("card");

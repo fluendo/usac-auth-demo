@@ -464,10 +464,8 @@ impl Timeline {
     /// verified audio segment, end of the green bar region).
     pub fn render_ms(&self) -> (u64, u64, u64) {
         let data = self.data.borrow();
-        let seq = effective_seq(&data);
-        let head = seq
-            .map(|seq_ns| head_ns(data.position_ns, seq_ns))
-            .unwrap_or(0);
+        let seq_ns = effective_seq(&data).unwrap_or(SEGMENT_LEN_NS);
+        let head = head_ns(data.position_ns, seq_ns);
         let green_end = green_end_ns(&data.bars, &snapped_segments(&data.segments), data.bar_ns);
         let frontier = verified_end_ns(&data.segments);
         (
@@ -675,25 +673,25 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
 
     let position = data.position_ns as i64;
     let view_ns = view_ns_for(width, data.window_ns) as i64;
-    // The auth frontier is the fixed worst-case delay from a sequence's last
-    // AU to its verdict (one sequence length). It only exists once a real
-    // verifier has reported a span; until then no head is drawn.
+    // The auth frontier sits one learned sequence behind the playhead. Until
+    // the first verdict teaches the length, use the default grid span so the
+    // head still slides left from the playhead instead of popping in place.
     let seq_opt = effective_seq(&data);
     let seq_ns = seq_opt.unwrap_or(SEGMENT_LEN_NS);
-    let auth = seq_opt.map(|seq_ns| head_ns(data.position_ns, seq_ns) as i64);
+    let auth_ns = head_ns(data.position_ns, seq_ns) as i64;
     // Sequence spans leave a ~20 ms hole between neighbours; attribute it to
     // the earlier sequence when colouring bars (same rule as the chips).
     let snapped = snapped_segments(&data.segments);
     let shown: Vec<Segment> = data
         .segments
         .iter()
-        .filter(|segment| auth.is_none_or(|auth_ns| (segment.start_ns as i64) < auth_ns))
+        .filter(|segment| (segment.start_ns as i64) < auth_ns)
         .cloned()
         .collect();
     let pending_start_ns = data
         .segments
         .iter()
-        .find(|segment| auth.is_some_and(|auth_ns| (segment.start_ns as i64) >= auth_ns))
+        .find(|segment| (segment.start_ns as i64) >= auth_ns)
         .map(|segment| segment.start_ns)
         .unwrap_or(data.next_start_ns);
     // Sequence spans leave a ~20 ms hole between neighbours. Attribute it to
@@ -801,20 +799,18 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         let _ = cr.fill();
     }
 
-    let auth_x = auth.map(x_of);
+    let auth_x = x_of(auth_ns);
     let playback_x = x_of(position);
 
     let _ = cr.restore();
 
     // Head lines run from the ruler markers down through the waveform. They
     // are stroked before the ruler text so the -2s / 0 labels stay on top.
-    if let Some(auth_x) = auth_x {
-        cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
-        cr.set_line_width(1.0);
-        cr.move_to(auth_x, RULER_LINE_Y);
-        cr.line_to(auth_x, wave_top + wave_h);
-        let _ = cr.stroke();
-    }
+    cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
+    cr.set_line_width(1.0);
+    cr.move_to(auth_x, RULER_LINE_Y);
+    cr.line_to(auth_x, wave_top + wave_h);
+    let _ = cr.stroke();
 
     cr.set_source_rgba(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2, 0.55);
     cr.set_line_width(1.0);
@@ -828,7 +824,8 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         position,
         window_start,
         span_ns,
-        auth_x.zip(seq_opt),
+        auth_x,
+        seq_opt,
         playback_x,
     );
 
@@ -1120,7 +1117,8 @@ fn draw_relative_ruler(
     position: i64,
     window_start: i64,
     span_ns: i64,
-    auth: Option<(f64, u64)>,
+    auth_x: f64,
+    known_seq_ns: Option<u64>,
     playback_x: f64,
 ) {
     let x_of = |ns: i64| ((ns - window_start) as f64 / span_ns as f64) * width;
@@ -1138,7 +1136,7 @@ fn draw_relative_ruler(
     // Head marker label: fixed `-seq_ns` text, only once the real sequence
     // length is known. Grid labels that would touch it or the playhead "0"
     // label are dropped, not shifted, so nothing overlaps.
-    let lag = auth.map(|(auth_x, seq_ns)| {
+    let lag = known_seq_ns.map(|seq_ns| {
         let text = lag_label(seq_ns);
         let width_px = text.len() as f64 * 5.0;
         let x = (auth_x - width_px / 2.0).clamp(0.0, (width - width_px).max(0.0));
@@ -1186,14 +1184,15 @@ fn draw_relative_ruler(
         k += 1;
     }
 
-    if let (Some((text, x, _)), Some((auth_x, _))) = (&lag, auth) {
-        cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
+    // Authentication head marker on the relative ruler; its lag label only
+    // appears once the verifier has reported a real sequence length.
+    cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
+    if let Some((text, x, _)) = &lag {
         cr.move_to(*x, 11.0);
         let _ = cr.show_text(text);
-        // Authentication head marker on the relative ruler.
-        cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
     }
+    cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
 
     // Playback head is 0 on this ruler.
     cr.set_source_rgb(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2);
