@@ -43,6 +43,14 @@ pub struct Args {
     /// Player state file (default: <control dir>/player.state)
     #[arg(long, env = "USAC_STATE_FILE")]
     pub state_file: Option<PathBuf>,
+
+    /// Certificate directory holding ca.crt, provider.crt, provider.key
+    #[arg(long, env = "USAC_CERTS_DIR", default_value = "/tmp/usac-certs-any")]
+    pub certs_dir: PathBuf,
+
+    /// Generate/validate the certificates, print their paths and exit
+    #[arg(long)]
+    pub prepare_certs: bool,
 }
 
 impl Args {

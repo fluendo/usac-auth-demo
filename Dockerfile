@@ -29,6 +29,7 @@ RUN apt-get update                       \
         libgstreamer-plugins-bad1.0-dev  \
         libglib2.0-dev                   \
         libssl-dev                       \
+        openssl                          \
         graphviz                         \
         gstreamer1.0-tools               \
         gstreamer1.0-plugins-base        \
@@ -65,11 +66,12 @@ WORKDIR /opt/ecodis
 RUN git clone https://gitlab.com/ecodis/exhale --branch=v1.2.2 \
     && cd exhale                                               \
     && make release                                            \
-    && ln -svf bin/exhale /usr/bin                             ;
+    && cp bin/exhale /usr/bin                                  ;
 
 # gstreamer
+ADD https://gitlab.freedesktop.org/gstreamer/gstreamer.git#main \
+        /opt/fluendo/gstreamer
 WORKDIR /opt/fluendo/gstreamer
-ADD https://gitlab.freedesktop.org/gstreamer/gstreamer.git#1.28.9 /opt/fluendo/gstreamer
 RUN meson setup build --prefix=/usr/local --buildtype=release    \
         -Dgpl=enabled                                            \
         -Dgst-plugins-bad:videoparsers=enabled                   \
@@ -86,17 +88,24 @@ RUN meson setup build --prefix=/usr/local --buildtype=release    \
     && if [ ${CLEAN_ARTIFACTS} = 1 ]; then rm -rf build; fi      ;
 
 # gst-plugins-rs with generic gkt
+COPY patch /tmp/patch
 ADD https://github.com/fluendo/gst-plugins-rs.git#usac-authenticity \
         /opt/fluendo/gst-plugins-rs
 WORKDIR /opt/fluendo/gst-plugins-rs
-RUN cargo build --release                                    \
-        -p gst-plugin-gtk4                                   \
-        -p gst-plugin-audiomediaauth                         \
-    && cp                                                    \
-        target/release/libgstgtk4.so                         \
-        target/release/libgstaudiomediaauth.so               \
-        /usr/local/lib/x86_64-linux-gnu/gstreamer-1.0/       \
-    && if [ ${CLEAN_ARTIFACTS} = 1 ]; then rm -rf target; fi ;
+RUN for p in /tmp/patch/gst-plugins-rs/*.patch; do                  \
+        echo "applying $p"                                          \
+        && patch -p1 -d /opt/fluendo/gst-plugins-rs < "$p";         \
+    done                                                            \
+    && cargo build --release                                        \
+        -p gst-plugin-gtk4                                          \
+        -p gst-plugin-audiomediaauth                                \
+        -p gst-plugin-dsc                                           \
+    && cp                                                           \
+        target/release/libgstgtk4.so                                \
+        target/release/libgstaudiomediaauth.so                      \
+        target/release/libgstdsc.so                                 \
+        /usr/local/lib/x86_64-linux-gnu/gstreamer-1.0/              \
+    && if [ ${CLEAN_ARTIFACTS} = 1 ]; then rm -rf target; fi        ;
 
 
 ENV GST_PLUGIN_PATH="/usr/local/lib/x86_64-linux-gnu/gstreamer-1.0"

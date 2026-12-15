@@ -2,18 +2,64 @@ use anyhow::{Context, Result};
 use gdk::prelude::*;
 use gst::prelude::*;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use crate::gst::fakeauth::{self, TamperState};
-use crate::gst::messages::{SegmentResult, Stream};
+use crate::categories::{AUTH, USAC};
+use crate::gst::tamper::{self, TamperState};
+
+const AUDIO_VERIFIER: &str = "audiomediaauthverifier";
+const VIDEO_VERIFIER: &str = "dscverifier";
+
+const FILE_PIPELINE: &str = r#"
+    filesrc name=src
+        ! qtdemux name=demux
+    demux.video_0
+        ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0
+        ! h265parse
+        ! video/x-h265,alignment=au
+        ! dscverifier name=dscverifier
+        ! avdec_h265
+        ! videoconvert
+        ! gtk4paintablesink name=video_sink
+    demux.audio_0
+        ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0
+        ! audiomediaauthverifier name=audiomediaauthverifier
+        ! fdkaacdec
+        ! audioconvert name=audio_convert
+        ! audioresample
+        ! level name=audio_level interval=16666667 post-messages=true
+        ! volume name=volume
+        ! pulsesink name=audio_sink
+"#;
+
+const LIVE_PIPELINE: &str = r#"
+    v4l2src name=camera
+        ! decodebin
+        ! videoconvert
+        ! gtk4paintablesink name=video_sink
+    pulsesrc name=audio_src
+        ! audioconvert name=audio_convert
+        ! audioresample
+        ! level name=audio_level interval=16666667 post-messages=true
+        ! volume name=volume
+        ! pulsesink name=audio_sink
+"#;
+
+/// Bus messages posted by `audiomediaauthverifier` (gst-plugin-audiomediaauth).
+const AUDIO_VERIFICATION: &str = "audiomediaauth-verification-result";
+const AUDIO_C2PA_VERIFICATION: &str = "audiomediaauth-c2pa-verification-result";
+
+/// Bus messages posted by `dscverifier` (gst-plugin-dsc).
+const DSC_VERIFICATION: &str = "dsc-verification-result";
+const DSC_C2PA_VERIFICATION: &str = "dsc-c2pa-verification-result";
 
 pub enum PlayerEvent {
-    Segment(SegmentResult),
-    Level {
-        pts_ns: u64,
-        rms: f64,
-    },
+    AudioUuid(gst::Structure),
+    Audio(gst::Structure),
+    Video(gst::Structure),
+    Level(gst::Structure),
     Prerolled {
         has_video: bool,
         duration: Option<gst::ClockTime>,
@@ -24,120 +70,133 @@ pub enum PlayerEvent {
 
 pub struct Player {
     pipeline: gst::Pipeline,
-    playbin: Option<gst::Element>,
     video_sink: gst::Element,
     volume: gst::Element,
     audio_sink: gst::Element,
     audio_pad: Option<gst::Pad>,
     video_seen: Arc<AtomicBool>,
-    tamper: TamperState,
+    /// Frames delivered to the video sink, for the real presented fps.
+    video_rate: Arc<Mutex<VideoRate>>,
     live: bool,
+    /// Target of the last flushing seek, reported until the pipeline catches up.
+    seek_target: Mutex<Option<gst::ClockTime>>,
+    /// Play requested before the pipeline could preroll; the transition to
+    /// PLAYING happens once preroll completes or a branch is attached.
+    wants_playing: Arc<AtomicBool>,
+    prerolled: AtomicBool,
 }
 
 impl Player {
-    pub fn new_file(path: &Path, tamper: TamperState) -> Result<Self> {
+    /// Fixed `filesrc ! qtdemux` pipeline with H.265 video and USAC audio.
+    ///
+    /// playbin3 is not used: its `audio-filter`/`video-filter` sit after the
+    /// decoder, while the verifiers need the compressed bitstream.
+    pub fn new_file(path: &Path, tamper: TamperState, certs: &Path) -> Result<Self> {
+        tamper.reset_pass();
         anyhow::ensure!(path.is_file(), "{} is not a file", path.display());
 
-        let playbin = gst::ElementFactory::make("playbin3")
-            .build()
-            .context("playbin3 is not available")?;
-        let uri = gst::glib::filename_to_uri(path, None)
-            .with_context(|| format!("building uri for {}", path.display()))?;
-        playbin.set_property("uri", uri.as_str());
+        let pipeline = build(FILE_PIPELINE)?;
+        pipeline
+            .by_name("src")
+            .context("filesrc missing from pipeline")?
+            .set_property("location", path.to_string_lossy().as_ref());
 
-        let (audio_bin, audio_pad, volume, audio_sink) = build_audio_bin(tamper.clone())?;
-        playbin.set_property("audio-sink", &audio_bin);
+        let audio_verifier = setup_verifier(&pipeline, AUDIO_VERIFIER, certs)?;
+        setup_verifier(&pipeline, VIDEO_VERIFIER, certs)?;
+        // Tamper point: before the verifier, so the signature check fails.
+        let verifier_sink = audio_verifier
+            .static_pad("sink")
+            .context("verifier sink pad")?;
+        tamper::attach_tamper(&verifier_sink, tamper);
 
-        let video_sink = gst::ElementFactory::make("gtk4paintablesink")
-            .build()
-            .context("gtk4paintablesink is not available (gst-plugin-gtk4)")?;
-        playbin.set_property("video-sink", &video_sink);
+        let video_sink = pipeline
+            .by_name("video_sink")
+            .context("video_sink missing from pipeline")?;
+        let volume = pipeline
+            .by_name("volume")
+            .context("volume missing from pipeline")?;
+        let audio_sink = pipeline
+            .by_name("audio_sink")
+            .context("audio_sink missing from pipeline")?;
+        let audio_pad = pipeline
+            .by_name("audio_convert")
+            .context("audio_convert missing from pipeline")?
+            .static_pad("src");
 
         let video_seen = Arc::new(AtomicBool::new(false));
+        let video_rate = Arc::new(Mutex::new(VideoRate::default()));
         if let Some(pad) = video_sink.static_pad("sink") {
-            fakeauth::attach(&pad, Stream::Video, TamperState::default());
-            watch_video(&pad, video_seen.clone());
-        } else {
-            gst::warning!(crate::categories::USAC, "video sink has no sink pad");
+            watch_video(&pad, video_seen.clone(), video_rate.clone());
         }
 
-        let pipeline = gst::Pipeline::new();
-        pipeline.add(&playbin)?;
+        gst::info!(
+            AUTH,
+            "usac-auth: file -> filesrc ! qtdemux, audio ! queue ! {AUDIO_VERIFIER} ! fdkaacdec, \
+             video ! queue ! h265parse ! {VIDEO_VERIFIER} ! avdec_h265 ! videoconvert"
+        );
+
+        pipeline.set_state(gst::State::Paused)?;
 
         Ok(Self {
             pipeline,
-            playbin: Some(playbin),
             video_sink,
             volume,
             audio_sink,
-            audio_pad: Some(audio_pad),
+            audio_pad,
             video_seen,
-            tamper,
+            video_rate,
             live: false,
+            seek_target: Mutex::new(None),
+            wants_playing: Arc::new(AtomicBool::new(false)),
+            prerolled: AtomicBool::new(false),
         })
     }
 
-    pub fn new_live(device: &str, audio_device: &str, tamper: TamperState) -> Result<Self> {
-        let pipeline = gst::Pipeline::new();
+    /// Live debug mode: no verifiers, verdicts stay undefined.
+    pub fn new_live(device: &str, audio_device: &str) -> Result<Self> {
+        let pipeline = build(LIVE_PIPELINE)?;
+        pipeline
+            .by_name("camera")
+            .context("camera missing from pipeline")?
+            .set_property("device", device);
+        pipeline
+            .by_name("audio_src")
+            .context("audio_src missing from pipeline")?
+            .set_property("device", audio_device);
 
-        let v4l2src = make("v4l2src")?;
-        v4l2src.set_property("device", device);
-        let decode = make("decodebin")?;
-        let videoconvert = make("videoconvert")?;
-        let video_sink = make("gtk4paintablesink")?;
+        let video_sink = pipeline
+            .by_name("video_sink")
+            .context("video_sink missing from pipeline")?;
+        let volume = pipeline
+            .by_name("volume")
+            .context("volume missing from pipeline")?;
+        let audio_sink = pipeline
+            .by_name("audio_sink")
+            .context("audio_sink missing from pipeline")?;
+        let audio_pad = pipeline
+            .by_name("audio_convert")
+            .context("audio_convert missing from pipeline")?
+            .static_pad("src");
 
-        let audio_src = make("pulsesrc")?;
-        audio_src.set_property("device", audio_device);
-        let (identity, audio_chain, middle, volume, audio_sink) = build_audio_chain()?;
-
-        for element in [&v4l2src, &decode, &videoconvert, &video_sink, &audio_src] {
-            pipeline.add(element)?;
-        }
-        pipeline.add(&identity)?;
-        for element in &audio_chain {
-            pipeline.add(element)?;
-        }
-        pipeline.add(&audio_sink)?;
-
-        gst::Element::link_many([&v4l2src, &decode])?;
-        gst::Element::link_many([&audio_src, &identity])?;
-        gst::Element::link_many([
-            &identity,
-            &middle[0],
-            &middle[1],
-            &middle[2],
-            &volume,
-            &audio_sink,
-        ])?;
-
-        let convert = videoconvert.clone();
-        decode.connect_pad_added(move |_, pad| {
-            let is_video = pad
-                .current_caps()
-                .map(|caps| caps.to_string().starts_with("video/"))
-                .unwrap_or(false);
-            if is_video && let Some(sink) = convert.static_pad("sink") {
-                let _ = pad.link(&sink);
-            }
-        });
-        gst::Element::link_many([&videoconvert, &video_sink])?;
-
-        let audio_pad = identity.static_pad("sink").context("audio identity pad")?;
-        fakeauth::attach(&audio_pad, Stream::Audio, tamper.clone());
+        let video_rate = Arc::new(Mutex::new(VideoRate::default()));
         if let Some(pad) = video_sink.static_pad("sink") {
-            fakeauth::attach(&pad, Stream::Video, TamperState::default());
+            watch_video(&pad, Arc::new(AtomicBool::new(true)), video_rate.clone());
         }
+
+        pipeline.set_state(gst::State::Paused)?;
 
         Ok(Self {
             pipeline,
-            playbin: None,
             video_sink,
             volume,
-            audio_sink: audio_sink.clone(),
-            audio_pad: Some(audio_pad),
+            audio_sink,
+            audio_pad,
             video_seen: Arc::new(AtomicBool::new(true)),
-            tamper,
+            video_rate,
             live: true,
+            seek_target: Mutex::new(None),
+            wants_playing: Arc::new(AtomicBool::new(false)),
+            prerolled: AtomicBool::new(false),
         })
     }
 
@@ -146,18 +205,43 @@ impl Player {
             .property::<Option<gdk::Paintable>>("paintable")
     }
 
+    /// Ask for playback. The pipeline only leaves PAUSED once it has prerolled,
+    /// otherwise pads added during the async state change stall it.
     pub fn play(&self) -> Result<()> {
-        self.pipeline.set_state(gst::State::Playing)?;
+        self.wants_playing.store(true, Ordering::SeqCst);
+        if self.prerolled.load(Ordering::SeqCst) {
+            self.pipeline.set_state(gst::State::Playing)?;
+        } else {
+            gst::info!(
+                AUTH,
+                "usac-auth: play requested before preroll, starting on async-done (state={})",
+                self.state()
+            );
+        }
         Ok(())
     }
 
     pub fn pause(&self) -> Result<()> {
+        self.wants_playing.store(false, Ordering::SeqCst);
         self.pipeline.set_state(gst::State::Paused)?;
         Ok(())
     }
 
+    /// Current/pending pipeline state, for the status log.
+    pub fn state(&self) -> String {
+        format!(
+            "{}/{}",
+            self.pipeline.current_state(),
+            self.pipeline.pending_state()
+        )
+    }
+
     pub fn is_playing(&self) -> bool {
-        self.pipeline.current_state() == gst::State::Playing
+        // Paused with PLAYING pending is still the async transition to playing;
+        // reporting it as paused makes the UI flicker on start and resume.
+        matches!(self.pipeline.current_state(), gst::State::Playing)
+            || (matches!(self.pipeline.current_state(), gst::State::Paused)
+                && matches!(self.pipeline.pending_state(), gst::State::Playing))
     }
 
     pub fn is_live(&self) -> bool {
@@ -165,23 +249,61 @@ impl Player {
     }
 
     pub fn position(&self) -> Option<gst::ClockTime> {
-        self.playbin.as_ref()?.query_position::<gst::ClockTime>()
+        if self.live {
+            return None;
+        }
+
+        let target = *self.seek_target.lock().unwrap();
+        let position = self.pipeline.query_position::<gst::ClockTime>();
+        let Some(target) = target else {
+            return position;
+        };
+
+        // Right after a flushing seek the sinks still report the old (or zero)
+        // position until data flows again; report the target until they catch up.
+        let caught_up = position.is_some_and(|position| {
+            position >= target && position - target < gst::ClockTime::from_mseconds(500)
+        });
+        if caught_up {
+            *self.seek_target.lock().unwrap() = None;
+            position
+        } else {
+            Some(target)
+        }
     }
 
     pub fn duration(&self) -> Option<gst::ClockTime> {
-        self.playbin.as_ref()?.query_duration::<gst::ClockTime>()
+        if self.live {
+            return None;
+        }
+        self.pipeline.query_duration()
     }
 
     pub fn seek(&self, secs: f64) -> Result<()> {
-        let Some(playbin) = &self.playbin else {
-            return Ok(());
-        };
         let target = gst::ClockTime::from_seconds_f64(secs.max(0.0));
-        let position = self
+        let target = self
             .duration()
             .map_or(target, |duration| target.min(duration));
-        playbin.seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, position)?;
+        self.pipeline
+            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)?;
+        *self.seek_target.lock().unwrap() = Some(target);
+        // A flush seek can park an async pipeline in PAUSED; ask for the state
+        // playback wants again.
+        self.resume_wanted();
         Ok(())
+    }
+
+    /// Ask for the state playback wants. The initial transition may have
+    /// completed before the branches existed, and a bin does not retry it.
+    fn resume_wanted(&self) {
+        let target = if self.wants_playing.load(Ordering::SeqCst) {
+            gst::State::Playing
+        } else {
+            gst::State::Paused
+        };
+        if let Err(error) = self.pipeline.set_state(target) {
+            gst::warning!(USAC, "usac-auth: resume {target:?} failed: {error}");
+        }
     }
 
     pub fn set_volume(&self, volume: f64) {
@@ -194,15 +316,16 @@ impl Player {
         }
     }
 
-    pub fn set_tamper(&self, on: bool) {
-        self.tamper.set(on);
-    }
-
     pub fn audio_rate(&self) -> Option<u32> {
         let caps = self.audio_pad.as_ref()?.current_caps()?;
         caps.structure(0)
             .and_then(|st| st.get::<i32>("rate").ok())
             .map(|rate| rate as u32)
+    }
+
+    /// Frames per second arriving at the video sink (not the UI redraw rate).
+    pub fn video_fps(&self) -> f64 {
+        self.video_rate.lock().unwrap().fps()
     }
 
     pub fn video_size(&self) -> Option<(i32, i32)> {
@@ -220,33 +343,43 @@ impl Player {
         while let Some(message) = bus.pop() {
             match message.view() {
                 gst::MessageView::Eos(..) => events.push(PlayerEvent::Eos),
-                gst::MessageView::Error(err) => events.push(PlayerEvent::Error(format!(
-                    "{} ({})",
-                    err.error(),
-                    err.debug().unwrap_or_default()
-                ))),
+                gst::MessageView::Error(err) => {
+                    let debug = err.debug().unwrap_or_default().trim().to_string();
+                    let text = if debug.is_empty() {
+                        err.error().to_string()
+                    } else {
+                        format!("{} ({debug})", err.error())
+                    };
+                    events.push(PlayerEvent::Error(text));
+                }
                 gst::MessageView::AsyncDone(..) => {
-                    if let Some(playbin) = &self.playbin {
-                        events.push(PlayerEvent::Prerolled {
-                            has_video: self.video_seen.load(Ordering::SeqCst),
-                            duration: playbin.query_duration::<gst::ClockTime>(),
-                        });
+                    let prerolled = matches!(
+                        self.pipeline.current_state(),
+                        gst::State::Paused | gst::State::Playing
+                    );
+                    self.prerolled.store(prerolled, Ordering::SeqCst);
+                    let wants_playing = self.wants_playing.load(Ordering::SeqCst);
+                    gst::info!(
+                        AUTH,
+                        "usac-auth: async-done prerolled={prerolled} wants-playing={wants_playing} state={}",
+                        self.state()
+                    );
+                    if prerolled && wants_playing {
+                        if let Err(error) = self.pipeline.set_state(gst::State::Playing) {
+                            events.push(PlayerEvent::Error(format!("playing: {error}")));
+                        }
                     }
+                    events.push(PlayerEvent::Prerolled {
+                        has_video: self.video_seen.load(Ordering::SeqCst),
+                        duration: self.duration(),
+                    });
                 }
                 gst::MessageView::Element(element) => {
                     let Some(st) = element.structure().map(|st| st.to_owned()) else {
                         continue;
                     };
-                    if let Some(segment) = SegmentResult::from_structure(&st) {
-                        events.push(PlayerEvent::Segment(segment));
-                    } else if st.name() == "level"
-                        && let Some(rms) = st.get::<gst::glib::ValueArray>("rms").ok()
-                        && let Some(db) = rms.get(0).and_then(|value| value.get::<f64>().ok())
-                    {
-                        events.push(PlayerEvent::Level {
-                            pts_ns: st.get::<u64>("timestamp").unwrap_or(0),
-                            rms: db,
-                        });
+                    if let Some(event) = element_event(st) {
+                        events.push(event);
                     }
                 }
                 _ => (),
@@ -257,6 +390,8 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.wants_playing.store(false, Ordering::SeqCst);
+        self.prerolled.store(false, Ordering::SeqCst);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -267,80 +402,136 @@ impl Drop for Player {
     }
 }
 
-fn watch_video(pad: &gst::Pad, seen: Arc<AtomicBool>) {
+/// Video frames that reached the presentation sink, as a rate over >= 1 s.
+#[derive(Default)]
+struct VideoRate {
+    frames: u64,
+    since: Option<Instant>,
+    fps: f64,
+}
+
+impl VideoRate {
+    fn tick(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+        self.frames += 1;
+    }
+
+    fn fps(&mut self) -> f64 {
+        let Some(since) = self.since else {
+            return 0.0;
+        };
+        let elapsed = since.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            self.fps = self.frames as f64 / elapsed;
+            self.frames = 0;
+            self.since = Some(Instant::now());
+        }
+        self.fps
+    }
+}
+
+fn element_event(st: gst::Structure) -> Option<PlayerEvent> {
+    match st.name().as_str() {
+        AUDIO_VERIFICATION => Some(PlayerEvent::AudioUuid(st)),
+        AUDIO_C2PA_VERIFICATION => Some(PlayerEvent::Audio(st)),
+        DSC_C2PA_VERIFICATION => Some(PlayerEvent::Video(st)),
+        // Signature-only video result: its C2PA sibling carries the same
+        // verdict plus the manifest data.
+        DSC_VERIFICATION => None,
+        "level" => Some(PlayerEvent::Level(st)),
+        _ => None,
+    }
+}
+
+fn build(desc: &str) -> Result<gst::Pipeline> {
+    gst::parse::launch(desc)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow::anyhow!("Parsed pipeline description is not a pipeline"))
+}
+
+fn setup_verifier(pipeline: &gst::Pipeline, name: &str, certs: &Path) -> Result<gst::Element> {
+    let element = pipeline
+        .by_name(name)
+        .with_context(|| format!("{name} missing from pipeline"))?;
+
+    let trust_store = certs.to_string_lossy().into_owned();
+    for property in ["trust-store-path", "key-store-path"] {
+        if element.find_property(property).is_some() {
+            element.set_property(property, trust_store.as_str());
+        }
+    }
+    // A tampered demo must keep playing: report, do not fail the stream.
+    for property in ["fail-on-verification-error", "fail-on-c2pa-error", "buffer"] {
+        if element.find_property(property).is_some() {
+            element.set_property(property, false);
+        }
+    }
+    // The signed AUs are not decodable as-is; the local verifier patch can
+    // strip the extension on the way out (patch/gst-plugins-rs/).
+    if name == AUDIO_VERIFIER && element.find_property("strip-auth").is_some() {
+        element.set_property("strip-auth", true);
+    }
+
+    gst::info!(
+        AUTH,
+        "usac-auth: {name} verifying against trust store {trust_store}"
+    );
+    Ok(element)
+}
+
+fn watch_video(pad: &gst::Pad, seen: Arc<AtomicBool>, rate: Arc<Mutex<VideoRate>>) {
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         seen.store(true, Ordering::SeqCst);
+        rate.lock().unwrap().tick();
         gst::PadProbeReturn::Ok
     });
 }
 
-fn make(name: &str) -> Result<gst::Element> {
-    gst::ElementFactory::make(name)
-        .build()
-        .with_context(|| format!("{name} is not available"))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
 
-fn make_level() -> Result<gst::Element> {
-    let level = make("level")?;
-    level.set_property("interval", 16_666_667u64);
-    level.set_property("post-messages", true);
-    Ok(level)
-}
-
-/// Audio sink bin used by playbin3: probe point -> conversion -> level -> volume -> sink.
-///
-/// The volume element sits after `level` so the volume bar never changes the
-/// visualization, as required by the demo.
-fn build_audio_bin(
-    tamper: TamperState,
-) -> Result<(gst::Bin, gst::Pad, gst::Element, gst::Element)> {
-    let (identity, chain, middle, volume, sink) = build_audio_chain()?;
-
-    let bin = gst::Bin::new();
-    for element in std::iter::once(&identity).chain(&chain) {
-        bin.add(element)?;
+    #[test]
+    fn element_event_classifies_bus_structures() {
+        gst::init().unwrap();
+        let audio = gst::Structure::builder(AUDIO_C2PA_VERIFICATION).build();
+        assert!(matches!(element_event(audio), Some(PlayerEvent::Audio(_))));
+        let uid = gst::Structure::builder(AUDIO_VERIFICATION).build();
+        assert!(matches!(
+            element_event(uid),
+            Some(PlayerEvent::AudioUuid(_))
+        ));
+        let video = gst::Structure::builder(DSC_C2PA_VERIFICATION).build();
+        assert!(matches!(element_event(video), Some(PlayerEvent::Video(_))));
+        let signature = gst::Structure::builder(DSC_VERIFICATION).build();
+        assert!(element_event(signature).is_none());
+        let level = gst::Structure::builder("level").build();
+        assert!(matches!(element_event(level), Some(PlayerEvent::Level(_))));
+        let unrelated = gst::Structure::builder("qtdemux-stats").build();
+        assert!(element_event(unrelated).is_none());
     }
-    bin.add(&sink)?;
 
-    gst::Element::link_many([
-        &identity, &middle[0], &middle[1], &middle[2], &volume, &sink,
-    ])?;
+    #[test]
+    fn video_rate_counts_frames_over_a_window() {
+        let mut rate = VideoRate {
+            frames: 0,
+            since: Some(Instant::now() - Duration::from_secs(2)),
+            fps: 0.0,
+        };
+        for _ in 0..60 {
+            rate.tick();
+        }
+        let fps = rate.fps();
+        assert!((29.0..=31.0).contains(&fps), "fps={fps}");
+        assert_eq!(rate.frames, 0);
+    }
 
-    let sink_pad = identity
-        .static_pad("sink")
-        .context("audio identity sink pad")?;
-    fakeauth::attach(&sink_pad, Stream::Audio, tamper);
-    let ghost = gst::GhostPad::with_target(&sink_pad)?;
-    bin.add_pad(&ghost)?;
-
-    Ok((bin, sink_pad, volume, sink))
-}
-
-/// Returns (identity probe point, all chain elements, conversion/level trio, volume, sink).
-#[allow(clippy::type_complexity)]
-fn build_audio_chain() -> Result<(
-    gst::Element,
-    Vec<gst::Element>,
-    [gst::Element; 3],
-    gst::Element,
-    gst::Element,
-)> {
-    let identity = gst::ElementFactory::make("identity")
-        .name("fakeaudiomediaauthverifier")
-        .build()
-        .context("identity is not available")?;
-    let convert = make("audioconvert")?;
-    let resample = make("audioresample")?;
-    let level = make_level()?;
-    let volume = make("volume")?;
-    let sink = make("pulsesink")?;
-
-    let chain = vec![
-        convert.clone(),
-        resample.clone(),
-        level.clone(),
-        volume.clone(),
-    ];
-
-    Ok((identity, chain, [convert, resample, level], volume, sink))
+    #[test]
+    fn video_rate_is_zero_before_the_first_window() {
+        let mut rate = VideoRate::default();
+        assert_eq!(rate.fps(), 0.0);
+        rate.tick();
+        assert_eq!(rate.fps(), 0.0);
+    }
 }

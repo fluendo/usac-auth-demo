@@ -20,10 +20,11 @@ x-common: &common
       - PULSE_SERVER=unix:${XDG_RUNTIME_DIR}/pulse/native
       - USAC_MEDIA_DIR=/usac/media
       - USAC_CONTROL_DIR=/usac/run
+      - USAC_CERTS_DIR=/tmp/usac-certs-any
     volumes:
       - ${XAUTHORITY}:${XAUTHORITY}:ro
       - ${XDG_RUNTIME_DIR}:${XDG_RUNTIME_DIR}
-      - ${FLU_CERTIFICATES_DIR:-/tmp/usac-certs-source}:/tmp/usac-certs-source
+      - ${FLU_CERTIFICATES_DIR:-/tmp/usac-certs-source}:/tmp/usac-certs-any
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - ./:/devel                            # live changes shared
       - ./media:/usac/media                  # media files

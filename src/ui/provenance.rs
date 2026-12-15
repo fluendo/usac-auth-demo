@@ -2,8 +2,6 @@ use std::cell::{Cell, RefCell};
 
 use gtk::prelude::*;
 
-use crate::gst::messages::Stream;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Ok,
@@ -12,10 +10,12 @@ enum Tone {
 }
 
 impl Tone {
+    /// Verifier status strings: "valid" / "invalid", plus the older
+    /// "ok" / "bad" spelling. Anything else (empty included) is still waiting.
     fn from_state(state: &str) -> Self {
         match state {
-            "ok" => Tone::Ok,
-            "bad" | "fail" => Tone::Fail,
+            "ok" | "valid" => Tone::Ok,
+            "bad" | "fail" | "invalid" => Tone::Fail,
             _ => Tone::Wait,
         }
     }
@@ -91,14 +91,30 @@ impl StreamCard {
         card
     }
 
-    fn set_own(&self, state: &str, detail: &str) {
-        self.own.set(Tone::from_state(state));
-        self.detail.replace(detail.to_string());
-        self.render();
-    }
+    /// One verifier structure: each pill comes from its own status field, the
+    /// certificate from its own, and everything else goes to the tooltip.
+    fn set_structure(&self, st: &gst::Structure, status_field: &str, note: &str) {
+        let own_status = str_field(st, status_field);
+        let c2pa_status = str_field(st, "c2pa-status");
+        self.own.set(Tone::from_state(&own_status));
+        self.c2pa.set(Tone::from_state(&c2pa_status));
 
-    fn set_c2pa(&self, tone: Tone) {
-        self.c2pa.set(tone);
+        let mut lines = vec![
+            format!("mediaauth: {}", or_wait(&own_status)),
+            format!("c2pa: {}", or_wait(&c2pa_status)),
+        ];
+        let certificate = str_field(st, "certificate-status");
+        if !certificate.is_empty() {
+            lines.push(format!("certificate: {certificate}"));
+        }
+        let error = str_field(st, "error");
+        if !error.is_empty() {
+            lines.push(error);
+        }
+        if !note.is_empty() {
+            lines.push(note.to_string());
+        }
+        self.detail.replace(lines.join("\n"));
         self.render();
     }
 
@@ -172,14 +188,11 @@ impl UidCard {
         card
     }
 
-    fn set(&self, stream: Stream, uid: &str) {
+    fn set(&self, video: bool, uid: &str) {
         if uid.is_empty() {
             return;
         }
-        let slot = match stream {
-            Stream::Video => 0,
-            Stream::Audio => 1,
-        };
+        let slot = usize::from(!video);
         self.uids.borrow_mut()[slot] = Some(uid.to_string());
         self.render();
     }
@@ -194,8 +207,12 @@ impl UidCard {
         set_uuid_value(&self.video, uids[0].as_deref());
         set_uuid_value(&self.audio, uids[1].as_deref());
 
+        // The audio message reports a canonical UUID, the DSC one a 32-char
+        // hex string, so compare them without dashes or case.
         let tone = match (&uids[0], &uids[1]) {
-            (Some(video), Some(audio)) if video == audio => Tone::Ok,
+            (Some(video), Some(audio)) if normalise_uuid(video) == normalise_uuid(audio) => {
+                Tone::Ok
+            }
             (Some(_), Some(_)) => Tone::Fail,
             _ => Tone::Wait,
         };
@@ -334,34 +351,81 @@ impl Provenance {
         self.uid.reset();
     }
 
-    /// shortcut: one manifest for the whole pipeline, per-stream data still pending,
-    /// so both groups show the same values until the pipeline reports them separately.
-    pub fn set_manifest(&self, title: &str, source: &str, signer: &str) {
-        self.video_manifest.set(title, source, signer);
-        self.audio_manifest.set(title, source, signer);
+    /// Feed an audio C2PA verifier structure into the audio card, UUID card
+    /// and manifest block. `note` is extra context for the tooltip only.
+    pub fn update_audio(&self, st: &gst::Structure, note: &str) {
+        self.audio.set_structure(st, "mediaauth-status", note);
+        self.set_uid(false, st);
+        self.update_manifest(&self.audio_manifest, st);
     }
 
-    pub fn set_c2pa(&self, ok: bool) {
-        let tone = if ok { Tone::Ok } else { Tone::Fail };
-        self.audio.set_c2pa(tone);
-        self.video.set_c2pa(tone);
+    /// Feed a video C2PA verifier structure into the video card, UUID card
+    /// and manifest block.
+    pub fn update_video(&self, st: &gst::Structure) {
+        self.video.set_structure(st, "dsc-status", "");
+        self.set_uid(true, st);
+        self.update_manifest(&self.video_manifest, st);
     }
 
-    pub fn set_audio(&self, state: &str, sub: &str) {
-        self.audio.set_own(state, sub);
+    /// The audio verifier's signature-only structure carries the content UUID;
+    /// its C2PA sibling carries the verdict and position.
+    pub fn update_audio_uuid(&self, st: &gst::Structure) {
+        self.set_uid(false, st);
     }
 
-    pub fn set_video(&self, state: &str, sub: &str) {
-        self.video.set_own(state, sub);
+    fn set_uid(&self, video: bool, st: &gst::Structure) {
+        let uid = first_field(st, &["content-uuid", "content-uid"]);
+        if !uid.is_empty() {
+            self.uid.set(video, &uid);
+        }
     }
 
-    pub fn set_uid(&self, stream: Stream, uid: &str) {
-        self.uid.set(stream, uid);
+    fn update_manifest(&self, manifest: &ManifestGroup, st: &gst::Structure) {
+        let title = str_field(st, "c2pa-manifest-title");
+        let source = first_field(
+            st,
+            &["c2pa-provenance", "dsci-key-source-uri", "auth-source-uri"],
+        );
+        let signer = str_field(st, "c2pa-signer");
+        // Always refresh: a manifest field can legitimately be empty, and the
+        // row shows an em dash rather than keeping a stale value.
+        manifest.set(&or_dash(&title), &or_dash(&source), &or_dash(&signer));
     }
+}
+
+fn str_field(st: &gst::Structure, name: &str) -> String {
+    st.get::<String>(name).unwrap_or_default()
+}
+
+/// First non-empty field among `names`; `[]` and `{}` count as empty.
+fn first_field(st: &gst::Structure, names: &[&str]) -> String {
+    for name in names {
+        let value = str_field(st, name);
+        if !value.is_empty() && value != "[]" && value != "{}" {
+            return value;
+        }
+    }
+    String::new()
 }
 
 /// Absorbs spare vertical space so the pane's units flex apart instead of
 /// pooling the extra height below the last card.
+fn normalise_uuid(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn or_dash(value: &str) -> String {
+    if value.trim().is_empty() {
+        "—".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 fn spacer() -> gtk::Box {
     let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     spacer.set_vexpand(true);
@@ -449,5 +513,31 @@ fn set_if_changed(label: &gtk::Label, text: &str) {
     if label.text() != text {
         label.set_text(text);
         label.set_tooltip_text(Some(text));
+    }
+}
+
+fn or_wait(status: &str) -> &str {
+    if status.is_empty() { "waiting" } else { status }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_field_skips_empty_spellings_and_falls_back() {
+        gst::init().unwrap();
+        let st = gst::Structure::builder("test")
+            .field("c2pa-provenance", "[]")
+            .field("dsci-key-source-uri", "{}")
+            .field("auth-source-uri", "https://source.example")
+            .build();
+        assert_eq!(
+            first_field(
+                &st,
+                &["c2pa-provenance", "dsci-key-source-uri", "auth-source-uri"]
+            ),
+            "https://source.example"
+        );
     }
 }

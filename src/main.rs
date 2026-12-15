@@ -1,5 +1,6 @@
 mod args;
 mod categories;
+mod cert;
 mod control;
 mod gst;
 mod persistence;
@@ -10,9 +11,24 @@ use clap::Parser;
 use gtk::prelude::*;
 
 fn main() -> Result<()> {
-    ::gst::init()?;
-
+    // Parse first: --prepare-certs must exit before GTK/GStreamer init.
     let args = args::Args::parse();
+    let certs = cert::prepare(&args.certs_dir)?;
+
+    if args.prepare_certs {
+        println!("{}", certs.ca_cert.display());
+        println!("{}", certs.cert.display());
+        println!("{}", certs.private_key.display());
+        return Ok(());
+    }
+
+    ::gst::init()?;
+    ::gst::info!(
+        categories::AUTH,
+        "certificates in {} (ca.crt, provider.crt, provider.key)",
+        certs.dir.display()
+    );
+
     let control = control::start(&args)?;
     let state = persistence::PlayerState::load(&args, &control)?;
 

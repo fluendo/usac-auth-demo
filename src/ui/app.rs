@@ -9,19 +9,20 @@ use gtk::prelude::*;
 use crate::args::Args;
 use crate::categories::{CONTROL, USAC};
 use crate::control::{Command, Control, Setting};
-use crate::gst::fakeauth::TamperState;
-use crate::gst::messages::Stream;
-use crate::gst::player::{Player, PlayerEvent};
+use crate::gst::player::Player;
+use crate::gst::tamper::TamperState;
 use crate::persistence::{
     DEFAULT_AUTOPLAY, DEFAULT_LEVEL_BAR_GAP, DEFAULT_LEVEL_BAR_MS, DEFAULT_LEVEL_CAP,
     DEFAULT_LEVEL_GAIN, GraphValues, PlayerState,
 };
 use crate::ui::provenance::Provenance;
 use crate::ui::source::SourceCard;
-use crate::ui::timeline::{Segment, Timeline, fmt_time};
+use crate::ui::timeline::{Timeline, fmt_time};
 use crate::ui::transport::Transport;
 
 const SEEK_THROTTLE: Duration = Duration::from_millis(200);
+
+mod gst_events;
 
 pub struct PlayerUi {
     window: gtk::ApplicationWindow,
@@ -35,6 +36,7 @@ pub struct PlayerUi {
     instance: String,
     media_dir: PathBuf,
     audio_device: String,
+    certs_dir: PathBuf,
     current_path: RefCell<Option<PathBuf>>,
     duration_ns: Cell<u64>,
     last_position_ns: Cell<u64>,
@@ -134,6 +136,7 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
         instance,
         media_dir,
         audio_device: args.audio_device.clone(),
+        certs_dir: args.certs_dir.clone(),
         current_path: RefCell::new(None),
         duration_ns: Cell::new(0),
         last_position_ns: Cell::new(0),
@@ -407,6 +410,28 @@ impl PlayerUi {
     }
 
     fn animate(&self) {
+        // A lost EOS (rapid seek landing on the end of the file) leaves the
+        // pipeline parked at the end with no events. If audio levels stop
+        // while playing, restart the file the same way EOS does.
+        let playing = self
+            .player
+            .borrow()
+            .as_ref()
+            .map(|player| player.is_playing())
+            .unwrap_or(false);
+        if playing
+            && self.levels_seen.get()
+            && self.last_level_at.get().elapsed() > Duration::from_millis(1200)
+        {
+            self.last_level_at.set(Instant::now());
+            let path = self.current_path.borrow().clone();
+            if let Some(path) = path {
+                gst::warning!(USAC, "playback stalled, reopening {}", path.display());
+                self.reset_timeline();
+                self.open_file(path, true);
+                return;
+            }
+        }
         self.frames.set(self.frames.get() + 1);
         let elapsed = self.fps_since.get().elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -644,14 +669,15 @@ impl PlayerUi {
             return;
         }
 
-        if let Some(player) = self.player.borrow().as_ref() {
-            player.set_tamper(on);
-        } else {
-            self.tamper.set(on);
-        }
+        // Tamper from the media position the user sees now; the probe decides
+        // per access unit by PTS, so buffered-ahead audio is handled correctly.
+        let position = self
+            .animated_position_ns()
+            .unwrap_or_else(|| self.last_position_ns.get());
+        self.tamper.arm_at(on, position);
 
         self.timeline.tamper().set_state(on);
-        self.timeline.add_tamper_event(self.last_position_ns.get());
+        self.timeline.add_tamper_event(position);
 
         gst::info!(
             CONTROL,
@@ -696,8 +722,7 @@ impl PlayerUi {
 
     fn seek(&self, secs: f64) {
         self.last_seek.set(Instant::now());
-        self.last_level_at
-            .set(Instant::now() - Duration::from_secs(1));
+        self.last_level_at.set(Instant::now());
         if let Some(player) = self.player.borrow().as_ref()
             && let Err(err) = player.seek(secs)
         {
@@ -718,14 +743,24 @@ impl PlayerUi {
     }
 
     fn open_path(&self, path: PathBuf) {
+        self.open_file(path, false);
+    }
+
+    /// `keep_seq`: reopening the same file (loop, stall recovery) keeps the
+    /// sequence length learned in the previous pass, so the auth head is known
+    /// from the first frame.
+    fn open_file(&self, path: PathBuf, keep_seq: bool) {
         self.close_player();
+        if !keep_seq {
+            self.timeline.forget_seq();
+        }
         self.reset_timeline();
         self.source.clear_message();
         self.source.loaded.set_text("Loading…");
         self.source.loaded.set_css_classes(&["loaded"]);
         *self.current_path.borrow_mut() = Some(path.clone());
 
-        match Player::new_file(&path, self.tamper.clone()) {
+        match Player::new_file(&path, self.tamper.clone(), &self.certs_dir) {
             Ok(player) => {
                 self.attach_player(player, &path);
                 self.source.set_loaded(&path);
@@ -745,7 +780,7 @@ impl PlayerUi {
         self.source.clear_message();
         self.current_path.borrow_mut().take();
 
-        match Player::new_live(&device, &self.audio_device, self.tamper.clone()) {
+        match Player::new_live(&device, &self.audio_device) {
             Ok(player) => {
                 self.attach_player(player, PathBuf::from(&device).as_path());
                 self.source.entry.set_text(&format!("{device} (live)"));
@@ -836,129 +871,6 @@ impl PlayerUi {
         }
     }
 
-    fn handle_event(&self, event: PlayerEvent) {
-        match event {
-            PlayerEvent::Segment(result) => {
-                self.meta_dirty.set(true);
-                self.provenance.set_c2pa(result.c2pa_status == "valid");
-                self.provenance.set_uid(result.stream, &result.content_uid);
-                if !result.title.is_empty() {
-                    self.provenance
-                        .set_manifest(&result.title, &result.source, &result.signer);
-                }
-
-                match result.stream {
-                    Stream::Audio => {
-                        self.timeline.add_segment(Segment {
-                            start_ns: result.start.nseconds(),
-                            end_ns: result.end.nseconds(),
-                            verified: result.verified,
-                            tampered: result.tampered,
-                        });
-                        let (verified, total) = self.timeline.counts();
-                        if result.tampered {
-                            let range = self
-                                .timeline
-                                .last_tampered_range()
-                                .map(|(start, end)| {
-                                    format!(
-                                        "{} - {} · {} of {} verified",
-                                        fmt_time(start),
-                                        fmt_time(end),
-                                        verified,
-                                        total
-                                    )
-                                })
-                                .unwrap_or_else(|| format!("{verified} of {total} verified"));
-                            self.provenance.set_audio("bad", &range);
-                        } else {
-                            self.provenance.set_audio(
-                                if verified == total { "ok" } else { "wait" },
-                                &format!("{verified} of {total} segments verified"),
-                            );
-                        }
-                    }
-                    Stream::Video => {
-                        if result.verified {
-                            self.provenance.set_video("ok", "Signed H.265 video");
-                        } else {
-                            self.provenance.set_video("bad", "Signature check failed");
-                        }
-                    }
-                }
-            }
-            PlayerEvent::Level { pts_ns, rms } => {
-                // Drop level messages queued before a seek/restart.
-                if let Some((target, at)) = self.awaiting_level.get() {
-                    if at.elapsed() >= Duration::from_secs(2) {
-                        self.awaiting_level.set(None);
-                    } else if pts_ns.abs_diff(target) > 500_000_000 {
-                        return;
-                    } else {
-                        self.awaiting_level.set(None);
-                        self.anchor(pts_ns);
-                    }
-                }
-
-                let amp = if rms <= -60.0 {
-                    0.0
-                } else {
-                    10f64.powf(rms / 20.0)
-                };
-                self.levels_seen.set(true);
-                self.timeline.push_level(pts_ns, amp);
-
-                // Anchor only forward, and only on a real drift: the wall
-                // clock carries the head between audio buffers, so it never
-                // steps backwards or wobbles on every level message.
-                let current = self
-                    .animated_position_ns()
-                    .unwrap_or_else(|| self.last_position_ns.get());
-                if pts_ns > current + 100_000_000 {
-                    self.anchor(pts_ns);
-                }
-            }
-            PlayerEvent::Prerolled {
-                has_video,
-                duration,
-            } => {
-                let file_open = self.current_path.borrow().is_some();
-                if !has_video && file_open {
-                    self.close_player();
-                    self.source
-                        .set_error("This file has no video stream. Pick a video file.");
-                    *self.current_path.borrow_mut() = None;
-                    return;
-                }
-                if let Some(duration) = duration {
-                    self.set_duration(duration.nseconds());
-                }
-                self.meta_dirty.set(true);
-            }
-            PlayerEvent::Eos => {
-                let live = self
-                    .player
-                    .borrow()
-                    .as_ref()
-                    .map(|player| player.is_live())
-                    .unwrap_or(false);
-                if live {
-                    gst::info!(USAC, "end of stream");
-                    self.set_playing(false);
-                } else {
-                    gst::info!(USAC, "end of stream, looping");
-                    self.seek(0.0);
-                    self.set_playing(true);
-                }
-            }
-            PlayerEvent::Error(err) => {
-                gst::error!(USAC, "playback error: {err}");
-                self.close_player();
-                self.source.set_error(&format!("Playback error: {err}"));
-            }
-        }
-    }
-
     fn refresh_meta(&self) {
         let path = self.current_path.borrow().clone();
         let Some(path) = path else {
@@ -1011,18 +923,28 @@ impl PlayerUi {
             .as_ref()
             .map(|player| player.is_playing())
             .unwrap_or(false);
+        let video_fps = self
+            .player
+            .borrow()
+            .as_ref()
+            .map(|player| player.video_fps())
+            .unwrap_or(0.0);
 
         let graph = self.graph_values();
         let dirty = graph != self.saved_graph.get();
+        let (head_ms, frontier_ms, green_end_ms) = self.timeline.render_ms();
 
         gst::info!(
             CONTROL,
-            "{}: status control={} file={} position={} position_ms={} playing={} tamper={} volume={:.2} muted={} gain={} bar={} gap={} cap={} autoplay={} dirty={} verified={}/{} fps={:.0}",
+            "{}: status control={} file={} position={} position_ms={} head_ms={} frontier_ms={} green_end_ms={} playing={} tamper={} volume={:.2} muted={} gain={} bar={} gap={} cap={} autoplay={} dirty={} verified={}/{} fps={:.0} vfps={:.1}",
             self.instance,
             self.control.path.display(),
             file,
             fmt_time(self.last_position_ns.get()),
             self.last_position_ns.get() / 1_000_000,
+            head_ms,
+            frontier_ms,
+            green_end_ms,
             playing,
             self.tamper.active(),
             self.transport.volume.value(),
@@ -1035,7 +957,8 @@ impl PlayerUi {
             dirty,
             verified,
             total,
-            self.fps.get()
+            self.fps.get(),
+            video_fps
         );
     }
 

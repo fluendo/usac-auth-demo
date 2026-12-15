@@ -1,0 +1,440 @@
+diff --git a/audio/audiomediaauth/src/codec/mod.rs b/audio/audiomediaauth/src/codec/mod.rs
+index 0e9cf250..5ded25bd 100644
+--- a/audio/audiomediaauth/src/codec/mod.rs
++++ b/audio/audiomediaauth/src/codec/mod.rs
+@@ -97,6 +97,10 @@ pub(crate) trait CodecBackend: Send + Sync {
+     /// Extracts the first authentication extension from an access unit.
+     fn parse_auth_extension(&self, au: &[u8]) -> Result<Option<ParsedAuthExtension>, CodecError>;
+ 
++    /// Removes the authentication extension from an access unit, returning the
++    /// access unit a plain decoder expects.
++    fn strip_auth_extension(&self, au: &[u8]) -> Result<Vec<u8>, CodecError>;
++
+     /// Extracts one fragment of the authentication extension from an AU.
+     fn parse_auth_fragment(&self, au: &[u8]) -> Result<Option<ParsedAuthFragment>, CodecError>;
+ 
+diff --git a/audio/audiomediaauth/src/codec/usac/config.rs b/audio/audiomediaauth/src/codec/usac/config.rs
+index 9a9d0d00..990695aa 100644
+--- a/audio/audiomediaauth/src/codec/usac/config.rs
++++ b/audio/audiomediaauth/src/codec/usac/config.rs
+@@ -34,6 +34,7 @@ struct ConfigLayout {
+     num_elements_end_bit: usize,
+     num_elements: u32,
+     first_element_bit: usize,
++    first_element_end_bit: usize,
+     first_element_type: u64,
+     first_ext_type: Option<u64>,
+     has_auth_info: bool,
+@@ -206,6 +207,7 @@ fn parse_layout(codec_data: &[u8]) -> Result<ConfigLayout, CodecError> {
+     let num_elements = (num_elements_minus1 + 1) as u32;
+ 
+     let first_element_bit = reader.position();
++    let mut first_element_end_bit = first_element_bit;
+     let mut first_element_type = 0u64;
+     let mut first_ext_type = None;
+     let mut has_auth_info = false;
+@@ -279,6 +281,9 @@ fn parse_layout(codec_data: &[u8]) -> Result<ConfigLayout, CodecError> {
+             }
+             _ => unreachable!(),
+         }
++        if index == 0 {
++            first_element_end_bit = reader.position();
++        }
+     }
+ 
+     // UsacConfigExtension().
+@@ -311,6 +316,7 @@ fn parse_layout(codec_data: &[u8]) -> Result<ConfigLayout, CodecError> {
+         num_elements_end_bit,
+         num_elements,
+         first_element_bit,
++        first_element_end_bit,
+         first_element_type,
+         first_ext_type,
+         has_auth_info,
+@@ -466,6 +472,54 @@ pub(crate) fn insert_auth_config(
+     Ok(rewritten)
+ }
+ 
++/// Rewrites `codec_data`, removing the first `ID_USAC_EXT` element when it
++/// carries `ID_EXT_ELE_AUTH_INFO`. Returns the input unchanged when the
++/// configuration declares no authentication extension.
++pub(crate) fn strip_auth_config(codec_data: &[u8]) -> Result<Vec<u8>, CodecError> {
++    let layout = parse_layout(codec_data)?;
++    if !layout.has_auth_info {
++        return Ok(codec_data.to_vec());
++    }
++    if !layout.auth_element_is_first {
++        return Err(CodecError(
++            "the authentication extension is not the first element".to_string(),
++        ));
++    }
++
++    let mut reader = BitReader::new(codec_data);
++    let mut writer = BitWriter::new();
++
++    writer
++        .copy_from(&mut reader, layout.num_elements_bit)
++        .map_err(|err| CodecError(format!("failed to copy ASC header: {err}")))?;
++
++    // New numElementsMinus1 drops the authentication element.
++    let num_elements_minus1 = layout
++        .num_elements
++        .checked_sub(2)
++        .ok_or_else(|| CodecError("cannot strip the only UsacDecoderConfig element".to_string()))?;
++    write_escaped_value(&mut writer, (4, 8, 16), u64::from(num_elements_minus1))
++        .map_err(|err| CodecError(format!("failed to write numElements: {err}")))?;
++
++    reader
++        .set_position(layout.first_element_end_bit)
++        .map_err(|err| CodecError(format!("failed to seek in AudioSpecificConfig: {err}")))?;
++    let tail_bits = layout.total_bits - layout.first_element_end_bit;
++    writer
++        .copy_from(&mut reader, tail_bits)
++        .map_err(|err| CodecError(format!("failed to copy UsacDecoderConfig: {err}")))?;
++
++    let mut stripped = writer.into_bytes();
++    // The signed configuration pads its last byte with zeros. Trimming it to a
++    // byte boundary restores the original length when the numElements field
++    // kept its width, i.e. below the first escalation level of the 15 element
++    // escape (4 -> 12 bits); larger counts keep their padding.
++    if layout.num_elements <= 16 {
++        stripped.truncate((layout.num_elements_bit + 4 + tail_bits) / 8);
++    }
++    Ok(stripped)
++}
++
+ #[allow(dead_code)]
+ fn layout_debug(codec_data: &[u8]) -> Option<(u64, usize, usize, u32, usize, bool, usize)> {
+     parse_layout(codec_data).ok().map(|layout| {
+@@ -572,6 +626,32 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn strip_restores_the_original_config() {
++        let asc = minimal_asc();
++        let signed = insert_auth_config(&asc, &test_config(), false).unwrap();
++        let stripped = strip_auth_config(&signed).unwrap();
++        assert_eq!(stripped, asc);
++        assert!(!inspect_config(&stripped).unwrap().has_auth_info);
++
++        // AudioSpecificConfig from tests/assets/usac-test.m4a.
++        let fixture = hex_bytes("f94643221cc0585000200095f04770b0");
++        let signed = insert_auth_config(&fixture, &test_config(), false).unwrap();
++        assert_eq!(strip_auth_config(&signed).unwrap(), fixture);
++    }
++
++    #[test]
++    fn strip_config_without_auth_is_unchanged() {
++        let asc = minimal_asc();
++        assert_eq!(strip_auth_config(&asc).unwrap(), asc);
++    }
++
++    #[test]
++    fn strip_rejects_malformed_config() {
++        assert!(strip_auth_config(&[]).is_err());
++        assert!(strip_auth_config(&[0xa5, 0x5a]).is_err());
++    }
++
+     #[test]
+     fn rejects_double_signing() {
+         let asc = minimal_asc();
+diff --git a/audio/audiomediaauth/src/codec/usac/frame.rs b/audio/audiomediaauth/src/codec/usac/frame.rs
+index 09b2ee95..f981a659 100644
+--- a/audio/audiomediaauth/src/codec/usac/frame.rs
++++ b/audio/audiomediaauth/src/codec/usac/frame.rs
+@@ -112,6 +112,35 @@ pub(crate) fn insert_auth_fragment(
+     Ok(writer.into_bytes())
+ }
+ 
++/// Removes the authentication extension from an AU and returns the original
++/// frame bits. Returns the input unchanged when no extension is present.
++pub(crate) fn strip_auth_extension(au: &[u8]) -> Result<Vec<u8>, CodecError> {
++    let Some(extension) = parse_auth_fragment(au, false)? else {
++        return Ok(au.to_vec());
++    };
++
++    let mut reader = BitReader::new(au);
++    let mut writer = BitWriter::new();
++    // Keep usacIndependencyFlag and drop the extension header and payload.
++    writer
++        .copy_from(&mut reader, 1)
++        .map_err(|err| CodecError(format!("failed to copy usacIndependencyFlag: {err}")))?;
++    let audio_bit_start = extension.payload_bit_start + extension.payload_bit_len;
++    reader
++        .set_position(audio_bit_start)
++        .map_err(|err| CodecError(format!("failed to seek in USAC access unit: {err}")))?;
++    let audio_bits = reader.remaining_bits();
++    writer
++        .copy_from(&mut reader, audio_bits)
++        .map_err(|err| CodecError(format!("failed to copy USAC frame payload: {err}")))?;
++
++    // The spliced AU pads its last byte with zeros; drop that partial byte so
++    // the result is byte-aligned like the AU the signer received.
++    let mut stripped = writer.into_bytes();
++    stripped.truncate((audio_bits + 1) / 8);
++    Ok(stripped)
++}
++
+ /// Parses an unfragmented authentication extension from an AU.
+ pub(crate) fn parse_auth_extension(au: &[u8]) -> Result<Option<FrameAuthExtension>, CodecError> {
+     parse_auth_fragment(au, false)
+@@ -311,6 +340,40 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn strip_restores_the_original_access_unit() {
++        let (au, _) = test_au(1000);
++        for payload_len in [3usize, 300] {
++            let payload = vec![0x3c; payload_len];
++            let spliced = insert_auth_extension(&au, &payload).unwrap();
++            assert_eq!(strip_auth_extension(&spliced).unwrap(), au);
++        }
++    }
++
++    #[test]
++    fn strip_without_extension_returns_input() {
++        let (au, _) = test_au(40);
++        let mut without = au.clone();
++        crate::codec::usac::bitstream::clear_bits(&mut without, 1, 1);
++        assert_eq!(strip_auth_extension(&without).unwrap(), without);
++    }
++
++    #[test]
++    fn strip_rejects_malformed_access_units() {
++        assert!(strip_auth_extension(&[]).is_err());
++
++        // usacIndependencyFlag, usacExtElementPresent, no default length and a
++        // declared payload of 4 bytes that is not there.
++        let mut writer = BitWriter::new();
++        writer.write_bit(true).unwrap();
++        writer.write_bit(true).unwrap();
++        writer.write_bit(false).unwrap();
++        writer.write_bits(4, 8).unwrap();
++        writer.write_bits(0, 8).unwrap();
++        let truncated = writer.into_bytes();
++        assert!(strip_auth_extension(&truncated).is_err());
++    }
++
+     #[test]
+     fn detects_audio_preroll_only_when_independent_and_present() {
+         let mut writer = BitWriter::new();
+diff --git a/audio/audiomediaauth/src/codec/usac/mod.rs b/audio/audiomediaauth/src/codec/usac/mod.rs
+index fc65adf3..373fdbfd 100644
+--- a/audio/audiomediaauth/src/codec/usac/mod.rs
++++ b/audio/audiomediaauth/src/codec/usac/mod.rs
+@@ -124,6 +124,10 @@ impl CodecBackend for UsacCodec {
+         }))
+     }
+ 
++    fn strip_auth_extension(&self, au: &[u8]) -> Result<Vec<u8>, CodecError> {
++        frame::strip_auth_extension(au)
++    }
++
+     fn parse_auth_fragment(
+         &self,
+         au: &[u8],
+@@ -200,6 +204,17 @@ mod tests {
+             4
+         );
+     }
++
++    #[test]
++    fn backend_strips_signed_access_units() {
++        let mut writer = crate::codec::usac::bitstream::BitWriter::new();
++        writer.write_bit(true).unwrap();
++        writer.write_bits(0x5a5a, 16).unwrap();
++        writer.write_bits(0x0f, 8).unwrap();
++        let au = writer.into_bytes();
++        let signed = frame::insert_auth_extension(&au, &[0x11, 0x22, 0x33]).unwrap();
++        assert_eq!(UsacCodec.strip_auth_extension(&signed).unwrap(), au);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/audio/audiomediaauth/src/verifier/imp.rs b/audio/audiomediaauth/src/verifier/imp.rs
+index 06433f7e..8980c2ec 100644
+--- a/audio/audiomediaauth/src/verifier/imp.rs
++++ b/audio/audiomediaauth/src/verifier/imp.rs
+@@ -38,6 +38,7 @@ struct Settings {
+     public_key_uri: Option<String>,
+     cache_c2pa_manifest: bool,
+     fail_on_c2pa_error: bool,
++    strip_auth: bool,
+ }
+ 
+ impl Default for Settings {
+@@ -48,6 +49,7 @@ impl Default for Settings {
+             public_key_uri: None,
+             cache_c2pa_manifest: true,
+             fail_on_c2pa_error: false,
++            strip_auth: false,
+         }
+     }
+ }
+@@ -123,6 +125,9 @@ struct State {
+         Vec<u8>,
+         gst_c2pa_core::C2paValidationResult,
+     )>,
++    strip_logged: bool,
++    /// Sink codec_data before stripping, used to verify the signed stream.
++    signed_codec_data: Option<Vec<u8>>,
+ }
+ 
+ #[derive(Default)]
+@@ -178,6 +183,15 @@ impl ObjectImpl for AudioMediaauthVerifier {
+                     .default_value(false)
+                     .readwrite()
+                     .build(),
++                glib::ParamSpecBoolean::builder("strip-auth")
++                    .nick("Strip authentication extension")
++                    .blurb(
++                        "Remove the USAC authentication extension from the output so a plain \
++                         decoder can consume the stream",
++                    )
++                    .default_value(false)
++                    .readwrite()
++                    .build(),
+             ]
+         });
+ 
+@@ -202,6 +216,9 @@ impl ObjectImpl for AudioMediaauthVerifier {
+             "fail-on-c2pa-error" => {
+                 settings.fail_on_c2pa_error = value.get().expect("type checked upstream");
+             }
++            "strip-auth" => {
++                settings.strip_auth = value.get().expect("type checked upstream");
++            }
+             _ => unimplemented!(),
+         }
+     }
+@@ -214,6 +231,7 @@ impl ObjectImpl for AudioMediaauthVerifier {
+             "public-key-uri" => settings.public_key_uri.to_value(),
+             "cache-c2pa-manifest" => settings.cache_c2pa_manifest.to_value(),
+             "fail-on-c2pa-error" => settings.fail_on_c2pa_error.to_value(),
++            "strip-auth" => settings.strip_auth.to_value(),
+             _ => unimplemented!(),
+         }
+     }
+@@ -1107,6 +1125,29 @@ impl AudioMediaauthVerifier {
+         state.sequence = None;
+         state.fragmented = None;
+         state.missing_reported = false;
++        state.signed_codec_data = None;
++    }
++
++    /// Returns `caps` with the authentication extension removed from
++    /// `codec_data`, remembering the signed configuration for verification.
++    fn strip_caps(&self, caps: &gst::Caps) -> Option<gst::Caps> {
++        let codec_data = codec::codec_data(caps)?;
++        let stripped = match crate::codec::usac::config::strip_auth_config(&codec_data) {
++            Ok(stripped) => stripped,
++            Err(err) => {
++                gst::warning!(CAT, imp = self, "cannot strip codec_data: {err}");
++                return None;
++            }
++        };
++
++        let mut out = caps.clone();
++        for structure in out.make_mut().iter_mut() {
++            if structure.has_field("codec_data") {
++                structure.set("codec_data", gst::Buffer::from_slice(stripped.clone()));
++            }
++        }
++        self.state.lock().unwrap().signed_codec_data = Some(codec_data);
++        Some(out)
+     }
+ }
+ 
+@@ -1155,8 +1196,14 @@ impl BaseTransformImpl for AudioMediaauthVerifier {
+     }
+ 
+     fn set_caps(&self, incaps: &gst::Caps, _outcaps: &gst::Caps) -> Result<(), gst::LoggableError> {
+-        let codec_data = codec::codec_data(incaps)
+-            .ok_or_else(|| gst::loggable_error!(CAT, "input caps have no codec_data"))?;
++        // With strip-auth the caps event was rewritten before reaching the
++        // base transform; verification still needs the signed configuration.
++        let signed_codec_data = self.state.lock().unwrap().signed_codec_data.clone();
++        let codec_data = match signed_codec_data {
++            Some(codec_data) => codec_data,
++            None => codec::codec_data(incaps)
++                .ok_or_else(|| gst::loggable_error!(CAT, "input caps have no codec_data"))?,
++        };
+         let info = crate::codec::usac::config::inspect_config(&codec_data)
+             .map_err(|err| gst::loggable_error!(CAT, "unsupported input configuration: {err}"))?;
+         if info.has_fill {
+@@ -1200,6 +1247,14 @@ impl BaseTransformImpl for AudioMediaauthVerifier {
+         state.sequence = None;
+         state.fragmented = None;
+         state.missing_reported = false;
++        if self.settings.lock().unwrap().strip_auth && !state.strip_logged {
++            state.strip_logged = true;
++            gst::info!(
++                CAT,
++                imp = self,
++                "strip-auth is enabled: the authentication extension is removed from the output"
++            );
++        }
+         Ok(())
+     }
+ 
+@@ -1222,11 +1277,57 @@ impl BaseTransformImpl for AudioMediaauthVerifier {
+         drop(map);
+ 
+         let pts = buf.pts();
++        let strip = self.settings.lock().unwrap().strip_auth;
+         let mut state = self.state.lock().unwrap();
+-        self.process_au(&mut state, &au, pts)
++        let verified = self.process_au(&mut state, &au, pts);
++        let backend = state.backend.clone();
++        // shortcut: fragmented payloads carry two extra per-AU flag bits, so
++        // they can only be stripped once the backend knows usacExtElementPayloadFrag
++        let fragmented = state.payload_frag;
++        drop(state);
++        verified?;
++
++        if !strip || fragmented {
++            return Ok(gst::FlowSuccess::Ok);
++        }
++        let Some(backend) = backend else {
++            gst::error!(CAT, imp = self, "codec backend is not negotiated");
++            return Err(gst::FlowError::NotNegotiated);
++        };
++
++        let stripped = backend.strip_auth_extension(&au).map_err(|err| {
++            gst::error!(
++                CAT,
++                imp = self,
++                "failed to strip the authentication extension: {err}"
++            );
++            gst::FlowError::Error
++        })?;
++
++        // In-place transform: the stripped AU only ever shrinks.
++        let mut map = buf.map_writable().map_err(|_| {
++            gst::error!(CAT, imp = self, "failed to map output buffer for writing");
++            gst::FlowError::Error
++        })?;
++        map.as_mut_slice()[..stripped.len()].copy_from_slice(&stripped);
++        drop(map);
++        buf.set_size(stripped.len());
++        Ok(gst::FlowSuccess::Ok)
+     }
+ 
+     fn sink_event(&self, event: gst::Event) -> bool {
++        // Rewritten before the base transform forwards it downstream: the
++        // decoder parses `codec_data` first, so it must not declare the
++        // authentication extension.
++        if self.settings.lock().unwrap().strip_auth
++            && let gst::EventView::Caps(caps) = event.view()
++        {
++            let signed = caps.caps().to_owned();
++            if let Some(stripped) = self.strip_caps(&signed) {
++                return self.parent_sink_event(gst::event::Caps::new(&stripped));
++            }
++        }
++
+         match event.view() {
+             gst::EventView::Eos(_) => {
+                 let mut state = self.state.lock().unwrap();

@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use gtk::cairo::{Context, FontSlant, FontWeight};
 use gtk::prelude::*;
 
-use crate::gst::fakeauth::SEGMENT_LEN_NS;
 use crate::persistence::{
     DEFAULT_LEVEL_BAR_GAP, DEFAULT_LEVEL_BAR_MS, DEFAULT_LEVEL_CAP, DEFAULT_LEVEL_GAIN,
 };
@@ -25,9 +24,13 @@ const KEEP_NS: u64 = 60_000_000_000;
 
 const PLAYBACK_COLOR: (f64, f64, f64) = (0.10, 0.39, 0.96);
 const AUTH_COLOR: (f64, f64, f64) = (0.12, 0.55, 0.35);
+/// Placeholder bar height for the stretch the verifier has not released yet.
+
+/// Segment grid before the verifier reports its first sequence length.
+const SEGMENT_LEN_NS: u64 = 2_000_000_000;
 
 #[derive(Debug, Clone, Copy)]
-pub struct Segment {
+struct Segment {
     pub start_ns: u64,
     pub end_ns: u64,
     pub verified: bool,
@@ -58,6 +61,9 @@ struct TimelineData {
     segments: Vec<Segment>,
     tamper_events: Vec<TamperEvent>,
     glows: Vec<(u64, Instant)>,
+    /// Longest sequence span learned so far; survives reset/seek/loop of
+    /// the same file so the auth head stays known.
+    learned_seq_ns: u64,
 }
 
 pub struct TamperControl {
@@ -281,6 +287,7 @@ impl Timeline {
             segments: Vec::new(),
             tamper_events: Vec::new(),
             glows: Vec::new(),
+            learned_seq_ns: 0,
         }));
 
         let area = gtk::DrawingArea::new();
@@ -409,9 +416,21 @@ impl Timeline {
         self.area.queue_draw();
     }
 
-    pub fn add_segment(&self, segment: Segment) {
+    /// Verdicts live on the same media-PTS time base as the level bars and the
+    /// playhead (no arrival anchor): the verifier's publication lag is real and
+    /// variable, so shifting chips by the playhead at arrival put them ahead of
+    /// the bars they colour and made the frontier lie.
+    pub fn add_segment(&self, start_ns: u64, end_ns: u64, verified: bool, tampered: bool) {
         {
             let mut data = self.data.borrow_mut();
+
+            let segment = Segment {
+                start_ns,
+                end_ns,
+                verified,
+                tampered,
+            };
+
             if data.segments.iter().any(|existing| {
                 existing.start_ns == segment.start_ns && existing.end_ns == segment.end_ns
             }) {
@@ -419,12 +438,43 @@ impl Timeline {
             }
             data.segments.push(segment);
             data.segments.sort_by_key(|segment| segment.start_ns);
-            data.next_start_ns = segment.end_ns;
+            data.next_start_ns = data.next_start_ns.max(segment.end_ns);
+            data.learned_seq_ns = data
+                .learned_seq_ns
+                .max(segment.end_ns.saturating_sub(segment.start_ns));
             data.glows
                 .retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
             data.glows.push((segment.end_ns, Instant::now()));
         }
         self.area.queue_draw();
+    }
+
+    /// Learned sequence length in nanoseconds (longest reported span), the
+    /// fallback before any verdict, and the step of the pending chip grid.
+    pub fn seq_ns(&self) -> u64 {
+        self.data.borrow().learned_seq_ns
+    }
+
+    /// Forget the learned sequence length (a different file is opened).
+    pub fn forget_seq(&self) {
+        self.data.borrow_mut().learned_seq_ns = 0;
+    }
+
+    /// What the frame actually draws, in ms: (auth head, end of the newest
+    /// verified audio segment, end of the green bar region).
+    pub fn render_ms(&self) -> (u64, u64, u64) {
+        let data = self.data.borrow();
+        let seq = effective_seq(&data);
+        let head = seq
+            .map(|seq_ns| head_ns(data.position_ns, seq_ns))
+            .unwrap_or(0);
+        let green_end = green_end_ns(&data.bars, &snapped_segments(&data.segments), data.bar_ns);
+        let frontier = verified_end_ns(&data.segments);
+        (
+            head / 1_000_000,
+            frontier / 1_000_000,
+            green_end / 1_000_000,
+        )
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -537,6 +587,74 @@ pub fn fmt_time(ns: u64) -> String {
     }
 }
 
+/// Authentication head: one learned sequence behind the playhead, continuous
+/// on media PTS. The verifier publishes a verdict one sequence after its
+/// media end, so at arrival (`position == end + seq_ns`) this lands on the
+/// newest verified chip's right edge; it starts at 0 and holds a constant
+/// `-seq_ns` offset.
+fn head_ns(position_ns: u64, seq_ns: u64) -> u64 {
+    position_ns.saturating_sub(seq_ns)
+}
+
+/// End of the newest segment drawn green (verified), i.e. the right edge of
+/// the last verified chip. Coincides with `head_ns` when a verdict arrives.
+fn verified_end_ns(segments: &[Segment]) -> u64 {
+    segments
+        .iter()
+        .filter(|segment| !segment.tampered)
+        .map(|segment| segment.end_ns)
+        .max()
+        .unwrap_or(0)
+}
+
+/// End of the green bar region as drawn: the last bar bucket covered by a
+/// verified segment. Can trail `verified_end_ns` while level bars are missing.
+fn green_end_ns(bars: &[Bar], segments: &[Segment], bar_ns: u64) -> u64 {
+    aggregate(bars, bar_ns)
+        .iter()
+        .filter(|bar| verdict_at(segments, bar.pts_ns) == Some(true))
+        .map(|bar| bar.pts_ns + bar_ns)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Segment spans with the small inter-sequence gaps (< 100 ms) closed by
+/// extending the earlier segment's end to the next segment's start.
+fn snapped_segments(segments: &[Segment]) -> Vec<Segment> {
+    let mut snapped = segments.to_vec();
+    for index in 0..snapped.len().saturating_sub(1) {
+        let next_start = snapped[index + 1].start_ns;
+        let end = snapped[index].end_ns;
+        if next_start > end && next_start - end < 100_000_000 {
+            snapped[index].end_ns = next_start;
+        }
+    }
+    snapped
+}
+
+/// Sequence length used for the auth head: the learned span, if any.
+fn effective_seq(data: &TimelineData) -> Option<u64> {
+    (data.learned_seq_ns > 0).then_some(data.learned_seq_ns)
+}
+
+#[cfg(test)]
+fn seq_len(segments: &[Segment]) -> Option<u64> {
+    segments
+        .iter()
+        .map(|segment| segment.end_ns.saturating_sub(segment.start_ns))
+        .max()
+        .filter(|len| *len > 0)
+}
+
+/// One decimal below a second, whole seconds above: "-0.6s" / "-2s".
+fn lag_label(seq_ns: u64) -> String {
+    if seq_ns < 1_000_000_000 {
+        format!("-{:.1}s", seq_ns as f64 / 1_000_000_000.0)
+    } else {
+        format!("-{}s", seq_ns / 1_000_000_000)
+    }
+}
+
 fn view_ns_for(width: f64, configured_ns: u64) -> u64 {
     let by_width = (width / PX_PER_SECOND * 1_000_000_000.0) as u64;
     configured_ns.max(by_width).max(1)
@@ -557,6 +675,30 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
 
     let position = data.position_ns as i64;
     let view_ns = view_ns_for(width, data.window_ns) as i64;
+    // The auth frontier is the fixed worst-case delay from a sequence's last
+    // AU to its verdict (one sequence length). It only exists once a real
+    // verifier has reported a span; until then no head is drawn.
+    let seq_opt = effective_seq(&data);
+    let seq_ns = seq_opt.unwrap_or(SEGMENT_LEN_NS);
+    let auth = seq_opt.map(|seq_ns| head_ns(data.position_ns, seq_ns) as i64);
+    // Sequence spans leave a ~20 ms hole between neighbours; attribute it to
+    // the earlier sequence when colouring bars (same rule as the chips).
+    let snapped = snapped_segments(&data.segments);
+    let shown: Vec<Segment> = data
+        .segments
+        .iter()
+        .filter(|segment| auth.is_none_or(|auth_ns| (segment.start_ns as i64) < auth_ns))
+        .cloned()
+        .collect();
+    let pending_start_ns = data
+        .segments
+        .iter()
+        .find(|segment| auth.is_some_and(|auth_ns| (segment.start_ns as i64) >= auth_ns))
+        .map(|segment| segment.start_ns)
+        .unwrap_or(data.next_start_ns);
+    // Sequence spans leave a ~20 ms hole between neighbours. Attribute it to
+    // the earlier sequence when colouring bars (same rule as the chips), so
+    // the verified region has no grey slivers inside it.
     let span_ns = view_ns + 2 * TRAIL_NS as i64;
     let window_start = position - (view_ns + TRAIL_NS as i64);
     let window_end = position + TRAIL_NS as i64;
@@ -566,12 +708,12 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     // One connector per period chip, at the same left-edge x the chip uses, in
     // the same order draw_period_chips draws them: pending chips, then Verified.
     let mut connectors: Vec<(u64, f64)> = Vec::new();
-    let mut pending_start = data.next_start_ns;
+    let mut pending_start = pending_start_ns;
     while (pending_start as i64) < window_end {
         connectors.push((pending_start, x_of(pending_start as i64)));
-        pending_start += SEGMENT_LEN_NS;
+        pending_start += seq_ns;
     }
-    for segment in &data.segments {
+    for segment in &shown {
         if segment.end_ns as i64 <= window_start || (segment.start_ns as i64) >= window_end {
             continue;
         }
@@ -603,7 +745,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     cr.rectangle(0.0, wave_top, width, wave_h);
     let _ = cr.clip();
 
-    for segment in &data.segments {
+    for segment in &shown {
         if !segment.tampered
             || segment.end_ns as i64 <= window_start
             || segment.start_ns as i64 >= window_end
@@ -644,7 +786,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     ] {
         cr.set_source_rgb(color.0, color.1, color.2);
         for bar in &buckets {
-            if verdict_at(&data.segments, bar.pts_ns) != wanted {
+            if verdict_at(&snapped, bar.pts_ns) != wanted {
                 continue;
             }
             let x = x_raw((bar.pts_ns + data.bar_ns / 2) as i64);
@@ -659,20 +801,20 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         let _ = cr.fill();
     }
 
-    // Authentication frontier: one segment behind playback, by definition.
-    let auth_ns = (position - SEGMENT_LEN_NS as i64).max(0);
-    let auth_x = x_of(auth_ns);
+    let auth_x = auth.map(x_of);
     let playback_x = x_of(position);
 
     let _ = cr.restore();
 
     // Head lines run from the ruler markers down through the waveform. They
     // are stroked before the ruler text so the -2s / 0 labels stay on top.
-    cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
-    cr.set_line_width(1.0);
-    cr.move_to(auth_x, RULER_LINE_Y);
-    cr.line_to(auth_x, wave_top + wave_h);
-    let _ = cr.stroke();
+    if let Some(auth_x) = auth_x {
+        cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
+        cr.set_line_width(1.0);
+        cr.move_to(auth_x, RULER_LINE_Y);
+        cr.line_to(auth_x, wave_top + wave_h);
+        let _ = cr.stroke();
+    }
 
     cr.set_source_rgba(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2, 0.55);
     cr.set_line_width(1.0);
@@ -686,7 +828,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         position,
         window_start,
         span_ns,
-        auth_x,
+        auth_x.zip(seq_opt),
         playback_x,
     );
 
@@ -735,10 +877,11 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         width,
         chip_top,
         chips_h,
-        &data.segments,
+        &shown,
         window_start,
         window_end,
-        data.next_start_ns,
+        pending_start_ns,
+        seq_ns,
         &data.glows,
         &x_raw,
     );
@@ -754,6 +897,7 @@ fn draw_period_chips(
     window_start: i64,
     window_end: i64,
     next_start_ns: u64,
+    seq_ns: u64,
     glows: &[(u64, Instant)],
     x_of: &impl Fn(i64) -> f64,
 ) {
@@ -765,7 +909,7 @@ fn draw_period_chips(
     // viewport is covered so there is no blank gap after the playback head.
     let mut pending_start = next_start_ns;
     while (pending_start as i64) < window_end {
-        let pending_end = pending_start + SEGMENT_LEN_NS;
+        let pending_end = pending_start + seq_ns;
         if (pending_end as i64) > window_start {
             draw_chip(
                 cr,
@@ -785,7 +929,7 @@ fn draw_period_chips(
         pending_start = pending_end;
     }
 
-    for segment in segments {
+    for (index, segment) in segments.iter().enumerate() {
         if segment.end_ns as i64 <= window_start || (segment.start_ns as i64) >= window_end {
             continue;
         }
@@ -807,7 +951,15 @@ fn draw_period_chips(
         };
 
         let x1 = x_of(segment.start_ns as i64);
-        let x2 = x_of(segment.end_ns as i64);
+        // Sequence spans leave a ~20 ms sliver between neighbours; snap the
+        // chip edge to the next segment so the row reads as contiguous while
+        // the label keeps the verifier's real timestamps.
+        let visual_end = segments
+            .get(index + 1)
+            .map(|next| next.start_ns)
+            .filter(|next| *next > segment.end_ns && next - segment.end_ns < 100_000_000)
+            .unwrap_or(segment.end_ns);
+        let x2 = x_of(visual_end as i64);
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
 
         let glow = glow_alpha(glows, segment.end_ns);
@@ -968,7 +1120,7 @@ fn draw_relative_ruler(
     position: i64,
     window_start: i64,
     span_ns: i64,
-    auth_x: f64,
+    auth: Option<(f64, u64)>,
     playback_x: f64,
 ) {
     let x_of = |ns: i64| ((ns - window_start) as f64 / span_ns as f64) * width;
@@ -983,17 +1135,33 @@ fn draw_relative_ruler(
     cr.select_font_face("Sans", FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(9.0);
 
+    // Head marker label: fixed `-seq_ns` text, only once the real sequence
+    // length is known. Grid labels that would touch it or the playhead "0"
+    // label are dropped, not shifted, so nothing overlaps.
+    let lag = auth.map(|(auth_x, seq_ns)| {
+        let text = lag_label(seq_ns);
+        let width_px = text.len() as f64 * 5.0;
+        let x = (auth_x - width_px / 2.0).clamp(0.0, (width - width_px).max(0.0));
+        (text, x, width_px)
+    });
+    let zero_width = 5.0;
+    let zero_x = (playback_x - zero_width / 2.0).clamp(0.0, (width - zero_width).max(0.0));
+    let clear_of_markers = |lx: f64, lw: f64| {
+        let clear_of_zero = lx + lw + 30.0 <= zero_x || zero_x + zero_width + 30.0 <= lx;
+        let clear_of_lag = lag
+            .as_ref()
+            .is_none_or(|(_, mx, mw)| lx + lw + 30.0 <= *mx || *mx + *mw + 30.0 <= lx);
+        clear_of_zero && clear_of_lag
+    };
+
     let step = AXIS_STEP_NS as i64;
     let mut k = 0i64;
     while k * step <= span_ns - 2 * TRAIL_NS as i64 {
         let rel = -k * step;
         let x = x_of(position + rel);
         if (0.0..=width).contains(&x) {
-            let is_auth = rel == -(SEGMENT_LEN_NS as i64);
             let is_playback = rel == 0;
-            let color = if is_auth {
-                AUTH_COLOR
-            } else if is_playback {
+            let color = if is_playback {
                 PLAYBACK_COLOR
             } else {
                 (0.62, 0.66, 0.72)
@@ -1010,16 +1178,22 @@ fn draw_relative_ruler(
             };
             let label_width = label.len() as f64 * 5.0;
             let lx = (x - label_width / 2.0).clamp(0.0, (width - label_width).max(0.0));
-            cr.move_to(lx, 11.0);
-            let _ = cr.show_text(&label);
+            if is_playback || clear_of_markers(lx, label_width) {
+                cr.move_to(lx, 11.0);
+                let _ = cr.show_text(&label);
+            }
         }
         k += 1;
     }
 
-    // Authentication head marker on the relative ruler.
-    cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
-    cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
+    if let (Some((text, x, _)), Some((auth_x, _))) = (&lag, auth) {
+        cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
+        cr.move_to(*x, 11.0);
+        let _ = cr.show_text(text);
+        // Authentication head marker on the relative ruler.
+        cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    }
 
     // Playback head is 0 on this ruler.
     cr.set_source_rgb(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2);
@@ -1029,7 +1203,95 @@ fn draw_relative_ruler(
 
 #[cfg(test)]
 mod tests {
-    use super::{Bar, aggregate, bar_half_height, draw_amp, push_bar};
+    use super::{
+        Bar, Segment, aggregate, bar_half_height, draw_amp, green_end_ns, head_ns, lag_label,
+        push_bar, seq_len, verified_end_ns,
+    };
+
+    fn segment(start_ns: u64, end_ns: u64) -> Segment {
+        Segment {
+            start_ns,
+            end_ns,
+            verified: true,
+            tampered: false,
+        }
+    }
+
+    fn tampered(start_ns: u64, end_ns: u64) -> Segment {
+        Segment {
+            start_ns,
+            end_ns,
+            verified: false,
+            tampered: true,
+        }
+    }
+
+    #[test]
+    fn sequence_length_is_the_longest_span() {
+        assert_eq!(seq_len(&[]), None);
+        // A zero-width span is not a usable length.
+        assert_eq!(seq_len(&[segment(1_000_000_000, 1_000_000_000)]), None);
+        // A partial trailing span must not shrink the nominal length.
+        assert_eq!(
+            seq_len(&[
+                segment(0, 618_000_000),
+                segment(640_000_000, 1_258_000_000),
+                segment(5_760_000_000, 5_994_000_000)
+            ]),
+            Some(618_000_000)
+        );
+    }
+
+    #[test]
+    fn lag_label_switches_precision_at_one_second() {
+        assert_eq!(lag_label(618_000_000), "-0.6s");
+        assert_eq!(lag_label(2_000_000_000), "-2s");
+        assert_eq!(lag_label(1_500_000_000), "-1s");
+    }
+
+    #[test]
+    fn head_is_one_sequence_behind_the_playhead() {
+        let segments = [
+            segment(0, 618_000_000),
+            segment(640_000_000, 1_258_000_000),
+            segment(1_280_000_000, 1_898_000_000),
+        ];
+        let seq_ns = seq_len(&segments).unwrap();
+        assert_eq!(seq_ns, 618_000_000);
+
+        // Continuous from zero, clamped before the first sequence completes.
+        assert_eq!(head_ns(0, seq_ns), 0);
+        assert_eq!(head_ns(300_000_000, seq_ns), 0);
+        assert_eq!(head_ns(3_151_000_000, seq_ns), 2_533_000_000);
+        assert_eq!(head_ns(4_900_000_000, seq_ns), 4_282_000_000);
+
+        // Measured arrival: playhead = end + latency, one sequence after its
+        // end, so the head lands exactly on the newest verified chip's edge.
+        let position = 1_898_000_000 + 618_000_000;
+        assert_eq!(head_ns(position, seq_ns), verified_end_ns(&segments));
+
+        // A tampered verdict never moves the verified frontier.
+        let with_bad = [
+            segments[0],
+            segments[1],
+            tampered(1_280_000_000, 1_898_000_000),
+        ];
+        assert_eq!(verified_end_ns(&with_bad), 1_258_000_000);
+    }
+
+    #[test]
+    fn green_bar_end_stops_where_level_bars_stop() {
+        let segments = [segment(0, 618_000_000)];
+        let bars: Vec<Bar> = (0..5)
+            .map(|i| Bar {
+                pts_ns: i * 100_000_000,
+                amp: 0.5,
+            })
+            .collect();
+        // Bars cover 0..500ms of a 0..618ms verdict: green ends at 500ms, not 618ms.
+        assert_eq!(green_end_ns(&bars, &segments, 100_000_000), 500_000_000);
+        assert_eq!(green_end_ns(&[], &segments, 100_000_000), 0);
+    }
 
     #[test]
     fn samples_keep_their_own_pts() {
