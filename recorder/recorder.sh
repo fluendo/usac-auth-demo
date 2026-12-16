@@ -17,7 +17,7 @@ AUDIO=default
 FIXTURE=0
 DURATION=
 
-CERTS_DIR=${USAC_CERTS_DIR:-/tmp/usac-certs-any}
+CERTS_DIR=${USAC_CERTS_DIR:-/usac/run/certs/demo}
 KEY=$CERTS_DIR/provider.key
 CRT=$CERTS_DIR/provider.crt
 CA=$CERTS_DIR/ca.crt

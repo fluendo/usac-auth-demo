@@ -20,7 +20,8 @@ fi
 if [ "$developer" = true ]; then
     if [ -d /devel ]; then
         SRC=/devel
-        PLAYER=(cargo run --release --)
+        ( cd "$SRC" && cargo build --release ) || exit 1
+        PLAYER=("$SRC/target/release/usac-auth-demo")
     else
         echo "Option -d: Missing repo volume at /devel."
         exit 1

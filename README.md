@@ -43,9 +43,9 @@ docker compose run --rm player -i
 Each separate application instance creates a FIFO that can be used to interact with the application programmatically or agentically:
 
 ```
-echo "tamper toggle" > .run/<instance-id>.fifo
-echo "seek 42"       > .run/<instance-id>.fifo
-echo "status"        > .run/<instance-id>.fifo
+echo "tamper toggle" > .run/control/<instance-id>.fifo
+echo "seek 42"       > .run/control/<instance-id>.fifo
+echo "status"        > .run/control/<instance-id>.fifo
 ```
 
 See self-documenting code at [src/control.rs](./src/control.rs).

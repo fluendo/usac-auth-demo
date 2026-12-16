@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
@@ -182,6 +183,10 @@ impl PlayerUi {
         // Heads animate on the frame clock; bus/control work stays on a timer.
         let ui = self.clone();
         self.window.add_tick_callback(move |_, _| {
+            if crate::SHUTDOWN.swap(false, Ordering::SeqCst) {
+                ui.window.close();
+                return glib::ControlFlow::Break;
+            }
             ui.animate();
             glib::ControlFlow::Continue
         });

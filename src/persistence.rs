@@ -10,7 +10,7 @@
 //!   and thrown away without touching the file.
 
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::Args;
 use crate::control::Control;
@@ -86,9 +86,8 @@ impl Default for PlayerState {
 impl PlayerState {
     pub fn load(args: &Args, control: &Control) -> Result<Self> {
         let path = args.state_file.clone().unwrap_or_else(|| {
-            let dir = control.path.parent().unwrap_or_else(|| Path::new("."));
             let name = args.instance.as_deref().unwrap_or("player");
-            dir.join(format!("{name}.state"))
+            control.state_dir.join(format!("{name}.state"))
         });
 
         let mut state = Self {

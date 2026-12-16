@@ -168,7 +168,21 @@ fn ranged(words: &mut std::str::SplitWhitespace, range: (f64, f64)) -> Option<f6
 pub struct Control {
     pub instance: String,
     pub path: PathBuf,
+    pub state_dir: PathBuf,
     pub rx: Receiver<Command>,
+}
+
+impl Control {
+    /// Remove this instance's FIFO. The reader thread exits with the process.
+    pub fn remove_fifo(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.remove_fifo();
+    }
 }
 
 pub fn start(args: &Args) -> Result<Control> {
@@ -176,10 +190,19 @@ pub fn start(args: &Args) -> Result<Control> {
         .instance
         .clone()
         .unwrap_or_else(|| format!("{}-{}", gst::glib::host_name(), std::process::id()));
+    let custom = args.control.is_some();
     let path = args
         .control
         .clone()
         .unwrap_or_else(|| default_path(&instance));
+    let state_dir = if custom {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    } else {
+        path.parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+    }
+    .to_path_buf();
 
     create_fifo(&path)?;
     gst::info!(
@@ -196,7 +219,12 @@ pub fn start(args: &Args) -> Result<Control> {
         .spawn(move || read_loop(&reader_path, tx))
         .context("spawning control reader")?;
 
-    Ok(Control { instance, path, rx })
+    Ok(Control {
+        instance,
+        path,
+        state_dir,
+        rx,
+    })
 }
 
 fn default_path(instance: &str) -> PathBuf {
@@ -205,11 +233,11 @@ fn default_path(instance: &str) -> PathBuf {
     }
 
     // Prefer the container runtime dir; fall back to the repo mount on the host.
-    let run_dir = Path::new("/run/usac");
+    let run_dir = Path::new("/run/usac/control");
     if run_dir.is_dir() || std::fs::create_dir_all(run_dir).is_ok() {
         run_dir.join(format!("{instance}.fifo"))
     } else {
-        PathBuf::from(".run").join(format!("{instance}.fifo"))
+        PathBuf::from(".run/control").join(format!("{instance}.fifo"))
     }
 }
 
@@ -272,6 +300,26 @@ fn read_loop(path: &Path, tx: Sender<Command>) {
 #[cfg(test)]
 mod tests {
     use super::{Command, Setting};
+
+    #[test]
+    fn drop_removes_only_the_instance_fifo() {
+        let dir = std::env::temp_dir().join(format!("usac-control-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance.fifo");
+        super::create_fifo(&path).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let control = super::Control {
+            instance: "test".into(),
+            path: path.clone(),
+            state_dir: dir.clone(),
+            rx,
+        };
+        drop(control);
+        assert!(!path.exists());
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_commands() {

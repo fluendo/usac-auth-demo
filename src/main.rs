@@ -10,6 +10,7 @@ use clap::Parser;
 use gtk::prelude::*;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub static USAC: LazyLock<::gst::DebugCategory> = LazyLock::new(|| {
     ::gst::DebugCategory::new("usac", ::gst::DebugColorFlags::empty(), Some("USAC demo"))
@@ -30,6 +31,14 @@ pub static CONTROL: LazyLock<::gst::DebugCategory> = LazyLock::new(|| {
         Some("Control FIFO"),
     )
 });
+
+/// Set by SIGINT/SIGTERM; the GTK tick closes the window so the normal
+/// close path runs (including FIFO cleanup).
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,6 +110,15 @@ fn main() -> Result<()> {
         println!("{}", certs.cert.display());
         println!("{}", certs.private_key.display());
         return Ok(());
+    }
+
+    unsafe {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP] {
+            libc::signal(
+                signal,
+                on_shutdown_signal as *const () as libc::sighandler_t,
+            );
+        }
     }
 
     ::gst::init()?;
