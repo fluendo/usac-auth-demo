@@ -303,7 +303,7 @@ impl Authenticity {
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("panel");
-        root.set_size_request(280, -1);
+        root.set_hexpand(true);
         root.set_vexpand(true);
         root.set_valign(gtk::Align::Fill);
 

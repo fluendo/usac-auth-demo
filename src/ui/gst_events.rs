@@ -203,12 +203,14 @@ fn update_level(ui: &PlayerUi, st: &gst::Structure) {
     if !ui.playhead.on_level(pts_ns) {
         return;
     }
+    // Start the new pass where playback actually resumed, not where it was
+    // asked to: a key-unit seek lands on an earlier keyframe.
     if let Some(pipeline) = ui.pipeline.borrow().as_ref()
-        && pipeline
-            .seek_target_ns()
-            .is_none_or(|target| pts_ns.saturating_add(250_000_000) >= target)
+        && pipeline.seek_target_ns().is_some()
     {
         pipeline.clear_seek_target();
+        ui.timeline.reset(pts_ns);
+        ui.authenticity.reset();
     }
     let amp = if db <= -60.0 {
         0.0

@@ -2,7 +2,7 @@ use gtk::prelude::*;
 
 pub struct Player {
     pub root: gtk::Box,
-    pub video_box: gtk::Box,
+    picture: gtk::Picture,
     pub play: gtk::ToggleButton,
     pub seek: gtk::Scale,
     pub current: gtk::Label,
@@ -23,9 +23,18 @@ impl Player {
 
         let video_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         video_box.add_css_class("video-area");
-        video_box.set_size_request(-1, 218);
+        video_box.set_size_request(320, 218);
         video_box.set_hexpand(true);
         video_box.set_vexpand(true);
+
+        // One picture for the whole session: recreating it made the sink's
+        // natural size come and go, which resized the whole window.
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_content_fit(gtk::ContentFit::Contain);
+        picture.set_hexpand(true);
+        picture.set_vexpand(true);
+        video_box.append(&picture);
 
         let video_chip = gtk::Label::builder()
             .label("waiting")
@@ -125,7 +134,7 @@ impl Player {
 
         Self {
             root,
-            video_box,
+            picture,
             play,
             seek,
             current,
@@ -141,22 +150,7 @@ impl Player {
     }
 
     pub fn set_video(&self, paintable: &gdk::Paintable) {
-        while let Some(child) = self.video_box.first_child() {
-            self.video_box.remove(&child);
-        }
-        let picture = gtk::Picture::new();
-        picture.set_paintable(Some(paintable));
-        picture.set_can_shrink(true);
-        picture.set_content_fit(gtk::ContentFit::Contain);
-        picture.set_hexpand(true);
-        picture.set_vexpand(true);
-        self.video_box.append(&picture);
-    }
-
-    pub fn clear_video(&self) {
-        while let Some(child) = self.video_box.first_child() {
-            self.video_box.remove(&child);
-        }
+        self.picture.set_paintable(Some(paintable));
     }
 
     pub fn set_playing(&self, playing: bool) {

@@ -299,8 +299,10 @@ impl Pipeline {
         let target = self
             .duration()
             .map_or(target, |duration| target.min(duration));
-        self.pipeline
-            .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, target)?;
+        self.pipeline.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
+            target,
+        )?;
         *self.seek_target.lock().unwrap() = Some(target);
         // A flush seek can park an async pipeline in PAUSED; ask for the state
         // playback wants again.

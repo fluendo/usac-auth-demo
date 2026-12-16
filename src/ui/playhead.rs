@@ -137,7 +137,7 @@ impl Playhead {
         if let Some((target, at)) = self.awaiting_level.get() {
             if at.elapsed() >= Duration::from_secs(2) {
                 self.awaiting_level.set(None);
-            } else if pts_ns.abs_diff(target) > 500_000_000 {
+            } else if pts_ns.abs_diff(target) > 2_000_000_000 {
                 return false;
             } else {
                 self.awaiting_level.set(None);

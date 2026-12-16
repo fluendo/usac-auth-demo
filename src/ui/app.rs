@@ -108,7 +108,28 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
     main.set_vexpand(true);
     player.root.set_hexpand(true);
     main.append(&player.root);
-    main.append(&authenticity.root);
+    // A scrolled window never propagates its child's width, so the pane stays a
+    // fixed third of the row whatever the auth cards say. Height still does:
+    // taller content makes the app taller.
+    let pane = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(true)
+        .vexpand(true)
+        .child(&authenticity.root)
+        .build();
+    pane.add_css_class("pane-scroll");
+    main.append(&pane);
+
+    let sized = pane.clone();
+    main.add_tick_callback(move |main, _| {
+        let width = (main.width() / 3).max(1);
+        if sized.width_request() != width {
+            sized.set_size_request(width, -1);
+        }
+        glib::ControlFlow::Continue
+    });
 
     content.append(&source.root);
     content.append(&main);

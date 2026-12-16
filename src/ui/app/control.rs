@@ -30,7 +30,7 @@ impl PlayerUi {
             Command::ToggleTamper => self.apply_tamper(!self.tamper.active()),
             Command::Play => self.set_playing(true),
             Command::Pause => self.set_playing(false),
-            Command::Seek(secs) => self.seek(secs),
+            Command::Seek(secs) => self.pending_seek.set(Some(secs)),
             Command::Mute(on) => self.set_muted(on),
             Command::ToggleMute => self.set_muted(!self.muted.get()),
             Command::Volume(value) => self.set_volume(value),

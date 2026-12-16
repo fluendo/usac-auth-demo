@@ -14,6 +14,7 @@ window { background-color: #f3f6fa; color: #1b2430; }
 .chip-blue { color: #1a63f4; background-color: #eef4ff; border-color: #d6e4ff; }
 
 .card { background-color: #ffffff; border: 1px solid #e3e9f0; border-radius: 12px; padding: 14px 16px; }
+.pane-scroll { background: none; }
 .panel { background-color: #ffffff; border: 1px solid #e0e0e0; border-radius: 12px; padding: 12px; }
 .card-tight { padding: 10px 16px; }
 .card-title { font-size: 18px; font-weight: 800; }
