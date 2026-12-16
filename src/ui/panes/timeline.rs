@@ -486,8 +486,10 @@ impl Timeline {
             data.last_tampered = Some((segment.start_ns, segment.end_ns));
         }
 
+        // A failed sequence reports how far verification got, not the sequence
+        // width, so only verified spans teach the length.
         let span = segment.end_ns.saturating_sub(segment.start_ns);
-        if span > 0 && span <= 5_000_000_000 {
+        if segment.verified && span > 0 && span <= 5_000_000_000 {
             data.learned_seq_ns = if data.learned_seq_ns == 0 {
                 span
             } else {
@@ -780,9 +782,9 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     }
 
     // Short connectors behind the bars: they run from the chips row's top edge
-    // up through the axis gap and stop 12px inside the wave, so only the lower
-    // part of the bars is overlapped and the top of the waveform stays clean.
-    let boundary_top = wave_top + wave_h - 12.0;
+    // up through the axis gap and stop level with the axis ticks, so the
+    // waveform itself stays clean.
+    let boundary_top = wave_top + wave_h + 2.0;
     let boundary_bottom = chip_top; // draw_chip fills at exactly `top`
     let _ = cr.save();
     cr.rectangle(0.0, boundary_top, width, boundary_bottom - boundary_top);
@@ -962,23 +964,30 @@ fn draw_period_chips(
     cr.rectangle(0.0, top - 1.0, width, height + 2.0);
     let _ = cr.clip();
 
-    // One anchored estimate, like mhas: never accumulate a grid of guesses.
-    let pending_end = next_start_ns + seq_ns;
-    if (pending_end as i64) > window_start && (next_start_ns as i64) < window_end {
+    // Predicted segments: one chip per sequence ahead of the run, out to the
+    // right edge. Faded, because they are guesses, not verdicts.
+    let step = seq_ns.max(1);
+    let mut start = next_start_ns;
+    while (start as i64) < window_end {
+        let end = start.saturating_add(step);
+        let _ = cr.push_group();
         draw_chip(
             cr,
-            x_of(next_start_ns as i64),
-            x_of(pending_end as i64),
+            x_of(start as i64),
+            x_of(end as i64),
             top,
             height,
             (0.965, 0.970, 0.975),
             (0.885, 0.900, 0.920),
-            &format!("{} - {}", fmt_time(next_start_ns), fmt_time(pending_end)),
+            &format!("{} - {}", fmt_time(start), fmt_time(end)),
             "",
             (0.66, 0.70, 0.75),
             false,
             0.0,
         );
+        let _ = cr.pop_group_to_source();
+        let _ = cr.paint_with_alpha(0.6);
+        start = end;
     }
 
     for (index, segment) in segments.iter().enumerate() {
@@ -1013,11 +1022,16 @@ fn draw_period_chips(
         // Sequence spans leave a ~20 ms sliver between neighbours; snap the
         // chip edge to the next segment so the row reads as contiguous while
         // the label keeps the verifier's real timestamps.
-        let visual_end = segments
+        let next_start = segments
             .get(index + 1)
             .map(|next| next.start_ns)
-            .filter(|next| *next > segment.end_ns && next - segment.end_ns < 100_000_000)
-            .unwrap_or(segment.end_ns);
+            .filter(|next| *next > segment.end_ns);
+        // A failed sequence stops where verification failed: its span runs to
+        // the next sequence, so the chip keeps the width of its neighbours.
+        let visual_end = match next_start {
+            Some(next) if !segment.verified || next - segment.end_ns < 100_000_000 => next,
+            _ => segment.end_ns,
+        };
         let x2 = x_of(visual_end as i64);
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
 
@@ -1034,7 +1048,11 @@ fn draw_period_chips(
             &format!(
                 "{} - {}",
                 fmt_time(segment.start_ns),
-                fmt_time(segment.end_ns)
+                fmt_time(if segment.verified {
+                    segment.end_ns
+                } else {
+                    visual_end
+                })
             ),
             status,
             status_color,
