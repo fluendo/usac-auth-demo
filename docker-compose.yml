@@ -37,10 +37,14 @@ services:
     <<: *common
     # command: bash
 
+  ingest:
+    <<: *common
+    profiles: ["ingest"]  # exclude from `docker compose up`
+    entrypoint: ["/devel/recorder/recorder.sh", "--ingest"]
+
   recorder:
     <<: *common
-    profiles: ["recorder"]  # exclude from `docker compose up`
-    # FIXME tricky if not volume'd in the future
+    profiles: ["recorder"]  # used by recorder/recorder.sh
     entrypoint: ["/devel/recorder/recorder.sh"]
 
 volumes:

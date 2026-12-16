@@ -9,37 +9,52 @@ A Rust GTK + GStreamer application demonstrating USAC Media Authenticity.
 
 ## Usage
 
-Build and run the docker images with:
+### Running the player
+
+Build and run the player GUI application via Docker:
 
 ```
 docker compose build
 docker compose up
 ```
 
-This spawns the application window, where you'll see a media player you can load files onto, along authenticity indicators and a time series of recent audio segments.
+This will spawn a graphical multimedia player with authentication labels and an audio time series.
 
-Drop your custom videos in `media/` to make them visible to the application, or record a signed video straight into place:
+The player takes media files that are volumed into the container from the [media/](media/) directory, and supports only signed USAC+H265. If no files are available, a fixture will be automatically generated for you.
+
+
+### Ingesting files
+
+The easiest way to provide the player with files is to drop pre-existing videos in [media/ingest](media/ingest/) and then run:
 
 ```
-# Camera + microphone
-./recorder/recorder.sh --devices --output media/take.mp4 --video /dev/video0 --audio default
-
-# Synthetic test source
-./recorder/recorder.sh --fixture --duration 10 --output media/fixture.mp4
-
-# Transcode any existing video to H.265 + USAC and sign it
-# (default output: media/<stem>-signed.mp4)
-./recorder/recorder.sh --input media/input.mp4
-
-# Mux without authentication/C2PA, for debugging the player
-./recorder/recorder.sh --fixture --duration 5 --no-sign --output media/unsigned.mp4
+docker compose run ingest
 ```
 
-Signed recordings write their C2PA sidecars flat next to the mp4:
-`<name>.mp4.audio-<uuid>.c2pa` and `<name>.mp4.video-<uuid>.c2pa`.
-Re-recording an existing output asks before overwriting; use `--overwrite` for automation.
+This will transcode and sign your files into [media/](media/), along their C2PA sidecars. Do not move or rename these files.
 
-## Developers
+
+### Recording / transcoding files
+
+Alternatively, you can directly run the [recorder](recorder/recorder.sh) script manually. This script will auto-instance a container, so the paths you pass to it must be container-compliant: [media/](media/) is volumed at `/usac/media`. Here's a few ways to produce media with it:
+
+```
+# record camera + microphone
+./recorder/recorder.sh --devices -o /usac/media/take.mp4
+
+# synthetic test clip rather than cam/mic
+./recorder/recorder.sh --fixture --duration 10 -o /usac/media/test.mp4
+
+# transcode an existing video
+./recorder/recorder.sh --input /usac/media/raw.mp4
+
+# see full help
+./recorder/recorder.sh --help
+```
+
+All output files will get their C2PA sidecars flat next to the transcoded output mp4: `<name>.mp4.audio-<uuid>.c2pa` and `<name>.mp4.video-<uuid>.c2pa`.
+
+## For developers
 
 ### Docker conveniences
 
