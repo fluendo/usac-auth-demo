@@ -1,8 +1,6 @@
 #!/usr/bin/env -S sh -c 'exec docker compose -f "$0" "$@"'
 
 x-common: &common
-    build:
-      context: .
     image: usac-auth-demo
     ipc: host
     privileged: true
@@ -35,6 +33,8 @@ x-common: &common
 services:
   player:
     <<: *common
+    build:
+      context: .
     # command: bash
 
   ingest:
