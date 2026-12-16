@@ -68,6 +68,7 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
     window.set_default_size(836, 920);
 
     let media_dir = args.media_dir();
+    let last_file = state.last_file.clone();
     let player = Player::new();
     let source = Source::new(&media_dir);
     let authenticity = Authenticity::new();
@@ -170,6 +171,9 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
         ui.open_path(file.clone());
     } else if let Some(device) = &args.device {
         ui.open_device(device.clone());
+    } else if let Some(file) = last_file.filter(|path| path.is_file()) {
+        gst::info!(USAC, "opening last file {}", file.display());
+        ui.open_path(file);
     } else if let Some(file) = first_video(&ui.media_dir) {
         gst::info!(USAC, "opening default file {}", file.display());
         ui.open_path(file);

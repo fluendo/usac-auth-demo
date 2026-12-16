@@ -169,6 +169,9 @@ impl PlayerUi {
             let ui = self.clone();
             move |_| {
                 ui.close_pipeline();
+                if ui.state_dirty.get() {
+                    ui.save_state();
+                }
                 ui.control.remove_fifo();
                 glib::Propagation::Proceed
             }

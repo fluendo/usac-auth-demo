@@ -65,6 +65,7 @@ pub struct PlayerState {
     pub level_bar_gap: f64,
     pub level_cap: f64,
     pub autoplay: bool,
+    pub last_file: Option<PathBuf>,
 }
 
 impl Default for PlayerState {
@@ -79,6 +80,7 @@ impl Default for PlayerState {
             level_bar_gap: DEFAULT_LEVEL_BAR_GAP,
             level_cap: DEFAULT_LEVEL_CAP,
             autoplay: DEFAULT_AUTOPLAY,
+            last_file: None,
         }
     }
 }
@@ -125,6 +127,12 @@ impl PlayerState {
                     }
                     "autoplay" => {
                         state.autoplay = value.trim().parse().unwrap_or(state.autoplay);
+                    }
+                    "file" => {
+                        let path = value.trim();
+                        if !path.is_empty() {
+                            state.last_file = Some(PathBuf::from(path));
+                        }
                     }
                     _ => (),
                 }
@@ -194,8 +202,14 @@ impl PlayerState {
             std::fs::create_dir_all(parent)?;
         }
 
+        let file = self
+            .last_file
+            .as_ref()
+            .map(|path| format!("file={}\n", path.display()))
+            .unwrap_or_default();
         let text = format!(
             "# USAC player state\n\
+             {file}\
              muted={}\n\
              volume={}\n\
              timeline_window={}\n\
@@ -228,6 +242,7 @@ impl PlayerState {
 #[cfg(test)]
 mod tests {
     use super::{GraphValues, PlayerState};
+    use std::path::PathBuf;
 
     fn temp_state(name: &str) -> PlayerState {
         let path = std::env::temp_dir().join(format!(
@@ -271,6 +286,15 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected} missing from {text}");
         }
+    }
+
+    #[test]
+    fn last_file_is_written() {
+        let mut state = temp_state("last-file");
+        state.last_file = Some(PathBuf::from("/usac/media/example.mp4"));
+        state.save().unwrap();
+        let text = std::fs::read_to_string(&state.path).unwrap();
+        assert!(text.contains("file=/usac/media/example.mp4"), "{text}");
     }
 
     #[test]

@@ -156,6 +156,8 @@ impl PlayerUi {
             Ok(pipeline) => {
                 self.attach_pipeline(pipeline, &path);
                 self.source.set_loaded(&path);
+                self.state.borrow_mut().last_file = Some(path.clone());
+                self.state_dirty.set(true);
                 gst::info!(USAC, "opened {}", path.display());
             }
             Err(err) => {
