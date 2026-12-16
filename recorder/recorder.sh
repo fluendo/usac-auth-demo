@@ -47,7 +47,8 @@ Modes:
 
 Options:
   -o, --output FILE    final mp4 path (default: recording-<stamp>.mp4,
-                       or <input-stem>-signed.mp4 for --input)
+                       or <input-stem>-signed.mp4 / <input-stem>-unsigned.mp4
+                       for --input)
   -v, --video DEVICE   V4L2 device for --devices (default: /dev/video0)
   -a, --audio SOURCE   PulseAudio source for --devices (default: default)
       --duration SECS  test-source duration (default 10)
@@ -129,7 +130,11 @@ validate_args() {
             transcode)
                 input_name=$(basename -- "$INPUT")
                 input_stem=${input_name%.*}
-                OUT=$MEDIA_DIR/${input_stem}-signed.mp4
+                if [ "$NO_SIGN" = 1 ]; then
+                    OUT=$MEDIA_DIR/${input_stem}-unsigned.mp4
+                else
+                    OUT=$MEDIA_DIR/${input_stem}-signed.mp4
+                fi
                 ;;
             *) OUT=$MEDIA_DIR/recording-$STAMP.mp4 ;;
         esac
