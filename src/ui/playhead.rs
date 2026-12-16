@@ -12,6 +12,7 @@ pub struct Playhead {
     anchor_pts_ns: Cell<u64>,
     anchor_at: Cell<Instant>,
     awaiting_level: Cell<Option<(u64, Instant)>>,
+    last_pts_ns: Cell<Option<u64>>,
     last_level_at: Cell<Instant>,
 }
 
@@ -24,6 +25,7 @@ impl Playhead {
             anchor_pts_ns: Cell::new(0),
             anchor_at: Cell::new(Instant::now()),
             awaiting_level: Cell::new(None),
+            last_pts_ns: Cell::new(None),
             last_level_at: Cell::new(Instant::now() - Duration::from_secs(1)),
         }
     }
@@ -44,6 +46,22 @@ impl Playhead {
         self.position_ns.replace(position_ns)
     }
 
+    pub fn set_position(&self, position_ns: u64) {
+        self.anchor(position_ns);
+    }
+
+    pub fn last_pts_ns(&self) -> u64 {
+        self.last_pts_ns.get().unwrap_or(0)
+    }
+
+    pub fn clock_lead_ns(&self) -> i64 {
+        self.position_ns.get() as i64 - self.last_pts_ns() as i64
+    }
+
+    pub fn last_level_age_ms(&self) -> u64 {
+        self.last_level_at.get().elapsed().as_millis() as u64
+    }
+
     pub fn levels_seen(&self) -> bool {
         self.levels_seen.get()
     }
@@ -60,12 +78,14 @@ impl Playhead {
         self.duration_ns.set(0);
         self.anchor(0);
         self.awaiting_level.set(Some((0, Instant::now())));
+        self.last_pts_ns.set(None);
         self.levels_seen.set(false);
     }
 
     pub fn seek(&self, position_ns: u64) {
         self.anchor(position_ns);
         self.awaiting_level.set(Some((position_ns, Instant::now())));
+        self.last_pts_ns.set(None);
     }
 
     pub fn anchor(&self, position_ns: u64) {
@@ -94,8 +114,15 @@ impl Playhead {
     }
 
     fn clock_position(&self) -> u64 {
+        // Interpolate at most 100 ms past the newest level message. A stalled
+        // sink must not keep the displayed head running into unplayed media.
         let elapsed = self.anchor_at.get().elapsed().as_nanos() as u64;
-        let mut position = self.anchor_pts_ns.get().saturating_add(elapsed);
+        let since_level = self.last_level_at.get().elapsed().as_nanos() as u64;
+        let allowed = elapsed.saturating_sub(since_level.saturating_sub(100_000_000));
+        let mut position = self.anchor_pts_ns.get().saturating_add(allowed);
+        if let Some(last_pts) = self.last_pts_ns.get() {
+            position = position.min(last_pts.saturating_add(100_000_000));
+        }
         let duration = self.duration_ns.get();
         if duration > 0 {
             position = position.min(duration);
@@ -126,13 +153,13 @@ impl Playhead {
             self.anchor(pts_ns);
         }
         self.levels_seen.set(true);
-        self.last_level_at.set(Instant::now());
 
         // Audio PTS is the clock: the wall clock carries the head
         // between buffers. If audio runs ahead, follow it; if it falls
         // behind, hold the head (never step backwards) until it
         // catches up.
         let current = self.clock_position();
+        self.last_level_at.set(Instant::now());
         let drift = pts_ns as i64 - current as i64;
         // A forward correction only counts once the anchor has aged:
         // a fresh burst of pre-decoded buffers is not audible yet.
@@ -146,6 +173,7 @@ impl Playhead {
             self.anchor_pts_ns.set(current);
             self.anchor_at.set(Instant::now() + excess);
         }
+        self.last_pts_ns.set(Some(pts_ns));
         true
     }
 }

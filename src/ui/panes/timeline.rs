@@ -56,14 +56,21 @@ struct TimelineData {
     gain: f64,
     cap: f64,
     position_ns: u64,
+    pass_start_ns: u64,
     next_start_ns: u64,
     bars: Vec<Bar>,
     segments: Vec<Segment>,
+    verified_total: usize,
+    segment_total: usize,
+    last_tampered: Option<(u64, u64)>,
     tamper_events: Vec<TamperEvent>,
     glows: Vec<(u64, Instant)>,
-    /// Longest sequence span learned so far; survives reset/seek/loop of
-    /// the same file so the auth head stays known.
+    /// Sequence width learned from the first verifier message; survives
+    /// reset/seek/loop of the same file.
     learned_seq_ns: u64,
+    /// Start-to-start distance between sequences (width + inter-sequence gap).
+    learned_stride_ns: u64,
+    last_segment_start_ns: Option<u64>,
 }
 
 pub struct TamperControl {
@@ -282,12 +289,18 @@ impl Timeline {
             gain: DEFAULT_LEVEL_GAIN,
             cap: DEFAULT_LEVEL_CAP,
             position_ns: 0,
+            pass_start_ns: 0,
             next_start_ns: 0,
             bars: Vec::new(),
             segments: Vec::new(),
+            verified_total: 0,
+            segment_total: 0,
+            last_tampered: None,
             tamper_events: Vec::new(),
             glows: Vec::new(),
             learned_seq_ns: 0,
+            learned_stride_ns: 0,
+            last_segment_start_ns: None,
         }));
 
         let area = gtk::DrawingArea::new();
@@ -382,16 +395,26 @@ impl Timeline {
             let mut data = self.data.borrow_mut();
             data.bars.clear();
             data.segments.clear();
+            data.verified_total = 0;
+            data.segment_total = 0;
+            data.last_tampered = None;
             data.tamper_events.clear();
             data.glows.clear();
             data.position_ns = position_ns;
+            data.pass_start_ns = position_ns;
             data.next_start_ns = position_ns;
+            data.last_segment_start_ns = None;
         }
         self.area.queue_draw();
     }
 
     pub fn set_position(&self, position_ns: u64) {
-        self.data.borrow_mut().position_ns = position_ns;
+        {
+            let mut data = self.data.borrow_mut();
+            data.position_ns = position_ns;
+            data.segments
+                .retain(|segment| segment.end_ns + KEEP_NS >= position_ns);
+        }
         self.area.queue_draw();
     }
 
@@ -421,32 +444,71 @@ impl Timeline {
     /// variable, so shifting chips by the playhead at arrival put them ahead of
     /// the bars they colour and made the frontier lie.
     pub fn add_segment(&self, start_ns: u64, end_ns: u64, verified: bool, tampered: bool) {
+        if end_ns <= start_ns || end_ns < self.data.borrow().pass_start_ns {
+            return;
+        }
+        let segment = Segment {
+            start_ns,
+            end_ns,
+            verified,
+            tampered,
+        };
         {
             let mut data = self.data.borrow_mut();
-
-            let segment = Segment {
-                start_ns,
-                end_ns,
-                verified,
-                tampered,
-            };
-
             if data.segments.iter().any(|existing| {
                 existing.start_ns == segment.start_ns && existing.end_ns == segment.end_ns
             }) {
                 return;
             }
-            data.segments.push(segment);
-            data.segments.sort_by_key(|segment| segment.start_ns);
-            data.next_start_ns = data.next_start_ns.max(segment.end_ns);
-            data.learned_seq_ns = data
-                .learned_seq_ns
-                .max(segment.end_ns.saturating_sub(segment.start_ns));
-            data.glows
-                .retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
-            data.glows.push((segment.end_ns, Instant::now()));
+            Self::insert_segment(&mut data, segment);
         }
         self.area.queue_draw();
+    }
+
+    fn insert_segment(data: &mut TimelineData, segment: Segment) {
+        if data.segments.iter().any(|existing| {
+            existing.start_ns == segment.start_ns && existing.end_ns == segment.end_ns
+        }) {
+            return;
+        }
+        data.segments.push(segment);
+        data.segments.sort_by_key(|segment| segment.start_ns);
+        data.next_start_ns = data.next_start_ns.max(segment.end_ns);
+        data.segment_total += 1;
+        if segment.verified {
+            data.verified_total += 1;
+        } else if segment.tampered {
+            data.last_tampered = Some((segment.start_ns, segment.end_ns));
+        }
+
+        let span = segment.end_ns.saturating_sub(segment.start_ns);
+        if span > 0 && span <= 5_000_000_000 {
+            data.learned_seq_ns = if data.learned_seq_ns == 0 {
+                span
+            } else {
+                (data.learned_seq_ns as f64 + (span as f64 - data.learned_seq_ns as f64) * 0.2)
+                    .round() as u64
+            };
+        }
+        if let Some(previous_start) = data.last_segment_start_ns {
+            let stride = segment.start_ns.saturating_sub(previous_start);
+            if stride >= span && stride <= span + 100_000_000 {
+                data.learned_stride_ns = if data.learned_stride_ns == 0 {
+                    stride
+                } else {
+                    (data.learned_stride_ns as f64
+                        + (stride as f64 - data.learned_stride_ns as f64) * 0.2)
+                        .round() as u64
+                };
+            }
+        }
+        data.last_segment_start_ns = Some(
+            data.last_segment_start_ns
+                .map_or(segment.start_ns, |previous| previous.max(segment.start_ns)),
+        );
+        data.glows
+            .retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
+        data.glows.push((segment.end_ns, Instant::now()));
     }
 
     /// Learned sequence length in nanoseconds (longest reported span), the
@@ -455,18 +517,31 @@ impl Timeline {
         self.data.borrow().learned_seq_ns
     }
 
+    pub fn stride_ns(&self) -> u64 {
+        self.data.borrow().learned_stride_ns
+    }
+
+    pub fn auth_offset_ns(&self) -> u64 {
+        self.data.borrow().learned_seq_ns
+    }
+
     /// Forget the learned sequence length (a different file is opened).
     pub fn forget_seq(&self) {
-        self.data.borrow_mut().learned_seq_ns = 0;
+        let mut data = self.data.borrow_mut();
+        data.learned_seq_ns = 0;
+        data.learned_stride_ns = 0;
+        data.last_segment_start_ns = None;
     }
 
     /// What the frame actually draws, in ms: (auth head, end of the newest
     /// verified audio segment, end of the green bar region).
     pub fn render_ms(&self) -> (u64, u64, u64) {
         let data = self.data.borrow();
-        let seq_ns = effective_seq(&data).unwrap_or(SEGMENT_LEN_NS);
-        let head = head_ns(data.position_ns, seq_ns);
-        let green_end = green_end_ns(&data.bars, &snapped_segments(&data.segments), data.bar_ns);
+        let head = effective_seq(&data)
+            .map(|width| head_ns(data.position_ns, width))
+            .unwrap_or(0);
+        let snapped = snapped_segments(&data.segments);
+        let green_end = green_end_ns(&data.bars, &snapped, data.bar_ns).min(data.position_ns);
         let frontier = verified_end_ns(&data.segments);
         (
             head / 1_000_000,
@@ -477,22 +552,11 @@ impl Timeline {
 
     pub fn counts(&self) -> (usize, usize) {
         let data = self.data.borrow();
-        let verified = data
-            .segments
-            .iter()
-            .filter(|segment| segment.verified)
-            .count();
-        (verified, data.segments.len())
+        (data.verified_total, data.segment_total)
     }
 
     pub fn last_tampered_range(&self) -> Option<(u64, u64)> {
-        self.data
-            .borrow()
-            .segments
-            .iter()
-            .rev()
-            .find(|segment| segment.tampered)
-            .map(|segment| (segment.start_ns, segment.end_ns))
+        self.data.borrow().last_tampered
     }
 }
 
@@ -599,7 +663,6 @@ fn head_ns(position_ns: u64, seq_ns: u64) -> u64 {
 fn verified_end_ns(segments: &[Segment]) -> u64 {
     segments
         .iter()
-        .filter(|segment| !segment.tampered)
         .map(|segment| segment.end_ns)
         .max()
         .unwrap_or(0)
@@ -610,7 +673,7 @@ fn verified_end_ns(segments: &[Segment]) -> u64 {
 fn green_end_ns(bars: &[Bar], segments: &[Segment], bar_ns: u64) -> u64 {
     aggregate(bars, bar_ns)
         .iter()
-        .filter(|bar| verdict_at(segments, bar.pts_ns) == Some(true))
+        .filter(|bar| verdict_at(segments, bar.pts_ns + bar_ns / 2) == Some(true))
         .map(|bar| bar.pts_ns + bar_ns)
         .max()
         .unwrap_or(0)
@@ -673,27 +736,18 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
 
     let position = data.position_ns as i64;
     let view_ns = view_ns_for(width, data.window_ns) as i64;
-    // The auth frontier sits one learned sequence behind the playhead. Until
-    // the first verdict teaches the length, use the default grid span so the
-    // head still slides left from the playhead instead of popping in place.
+    // Verdicts are facts from the verifier; the auth head is display-only.
+    // Its lag starts at zero and eases to the learned sequence width.
     let seq_opt = effective_seq(&data);
     let seq_ns = seq_opt.unwrap_or(SEGMENT_LEN_NS);
-    let auth_ns = head_ns(data.position_ns, seq_ns) as i64;
-    // Sequence spans leave a ~20 ms hole between neighbours; attribute it to
-    // the earlier sequence when colouring bars (same rule as the chips).
+    let auth = seq_opt.map(|width| head_ns(data.position_ns, width));
+    let auth_ns = auth.unwrap_or(0) as i64;
+    let shown = data.segments.clone();
     let snapped = snapped_segments(&data.segments);
-    let shown: Vec<Segment> = data
-        .segments
-        .iter()
-        .filter(|segment| (segment.start_ns as i64) < auth_ns)
-        .cloned()
-        .collect();
-    let pending_start_ns = data
-        .segments
-        .iter()
-        .find(|segment| (segment.start_ns as i64) >= auth_ns)
-        .map(|segment| segment.start_ns)
-        .unwrap_or(data.next_start_ns);
+    let pending_start_ns = match (data.last_segment_start_ns, data.learned_stride_ns) {
+        (Some(last), stride) if stride > 0 => last.saturating_add(stride),
+        _ => data.next_start_ns,
+    };
     // Sequence spans leave a ~20 ms hole between neighbours. Attribute it to
     // the earlier sequence when colouring bars (same rule as the chips), so
     // the verified region has no grey slivers inside it.
@@ -706,10 +760,8 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     // One connector per period chip, at the same left-edge x the chip uses, in
     // the same order draw_period_chips draws them: pending chips, then Verified.
     let mut connectors: Vec<(u64, f64)> = Vec::new();
-    let mut pending_start = pending_start_ns;
-    while (pending_start as i64) < window_end {
-        connectors.push((pending_start, x_of(pending_start as i64)));
-        pending_start += seq_ns;
+    if (pending_start_ns as i64) < window_end {
+        connectors.push((pending_start_ns, x_of(pending_start_ns as i64)));
     }
     for segment in &shown {
         if segment.end_ns as i64 <= window_start || (segment.start_ns as i64) >= window_end {
@@ -772,6 +824,8 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     cr.line_to(width, mid);
     let _ = cr.stroke();
 
+    let auth_x = x_of(auth_ns);
+    let playback_x = x_of(position);
     let bucket_px = (data.bar_ns as f64 / span_ns as f64) * width;
     let fill = (1.0 - data.bar_gap).clamp(0.05, 1.0);
     let bar_width = (bucket_px * fill).clamp(1.0, (bucket_px * 0.98).max(1.0));
@@ -784,33 +838,34 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     ] {
         cr.set_source_rgb(color.0, color.1, color.2);
         for bar in &buckets {
-            if verdict_at(&snapped, bar.pts_ns) != wanted {
+            if verdict_at(&snapped, bar.pts_ns + data.bar_ns / 2) != wanted {
                 continue;
             }
             let x = x_raw((bar.pts_ns + data.bar_ns / 2) as i64);
+            let left = x - bar_width / 2.0;
+            // The player head is the present: never draw a bar ahead of it.
+            // Keep the half bucket that straddles the head.
+            if left >= playback_x {
+                continue;
+            }
+            let right = (x + bar_width / 2.0).min(playback_x).max(left + 1.0);
             let amplitude = bar_half_height(draw_amp(bar.amp, data.gain, data.cap), wave_h);
-            cr.rectangle(
-                x - bar_width / 2.0,
-                mid - amplitude,
-                bar_width,
-                amplitude * 2.0,
-            );
+            cr.rectangle(left, mid - amplitude, right - left, amplitude * 2.0);
         }
         let _ = cr.fill();
     }
-
-    let auth_x = x_of(auth_ns);
-    let playback_x = x_of(position);
 
     let _ = cr.restore();
 
     // Head lines run from the ruler markers down through the waveform. They
     // are stroked before the ruler text so the -2s / 0 labels stay on top.
-    cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
-    cr.set_line_width(1.0);
-    cr.move_to(auth_x, RULER_LINE_Y);
-    cr.line_to(auth_x, wave_top + wave_h);
-    let _ = cr.stroke();
+    if auth.is_some() {
+        cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
+        cr.set_line_width(1.0);
+        cr.move_to(auth_x, RULER_LINE_Y);
+        cr.line_to(auth_x, wave_top + wave_h);
+        let _ = cr.stroke();
+    }
 
     cr.set_source_rgba(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2, 0.55);
     cr.set_line_width(1.0);
@@ -902,28 +957,23 @@ fn draw_period_chips(
     cr.rectangle(0.0, top - 1.0, width, height + 2.0);
     let _ = cr.clip();
 
-    // Predicted segments, waiting for their verdict. Walk forward until the
-    // viewport is covered so there is no blank gap after the playback head.
-    let mut pending_start = next_start_ns;
-    while (pending_start as i64) < window_end {
-        let pending_end = pending_start + seq_ns;
-        if (pending_end as i64) > window_start {
-            draw_chip(
-                cr,
-                x_of(pending_start as i64),
-                x_of(pending_end as i64),
-                top,
-                height,
-                (0.965, 0.970, 0.975),
-                (0.885, 0.900, 0.920),
-                &format!("{} - {}", fmt_time(pending_start), fmt_time(pending_end)),
-                "",
-                (0.66, 0.70, 0.75),
-                false,
-                0.0,
-            );
-        }
-        pending_start = pending_end;
+    // One anchored estimate, like mhas: never accumulate a grid of guesses.
+    let pending_end = next_start_ns + seq_ns;
+    if (pending_end as i64) > window_start && (next_start_ns as i64) < window_end {
+        draw_chip(
+            cr,
+            x_of(next_start_ns as i64),
+            x_of(pending_end as i64),
+            top,
+            height,
+            (0.965, 0.970, 0.975),
+            (0.885, 0.900, 0.920),
+            &format!("{} - {}", fmt_time(next_start_ns), fmt_time(pending_end)),
+            "",
+            (0.66, 0.70, 0.75),
+            false,
+            0.0,
+        );
     }
 
     for (index, segment) in segments.iter().enumerate() {
@@ -931,7 +981,14 @@ fn draw_period_chips(
             continue;
         }
 
-        let (background, border, status_color, status) = if segment.tampered {
+        let (background, border, status_color, status) = if segment.verified {
+            (
+                (0.95, 0.99, 0.97),
+                (0.72, 0.92, 0.82),
+                (0.12, 0.55, 0.35),
+                "Verified",
+            )
+        } else if segment.tampered {
             (
                 (1.0, 0.96, 0.96),
                 (0.96, 0.80, 0.80),
@@ -940,10 +997,10 @@ fn draw_period_chips(
             )
         } else {
             (
-                (0.95, 0.99, 0.97),
-                (0.72, 0.92, 0.82),
-                (0.12, 0.55, 0.35),
-                "Verified",
+                (0.965, 0.970, 0.975),
+                (0.885, 0.900, 0.920),
+                (0.66, 0.70, 0.75),
+                "Invalid",
             )
         };
 
@@ -1184,15 +1241,15 @@ fn draw_relative_ruler(
         k += 1;
     }
 
-    // Authentication head marker on the relative ruler; its lag label only
-    // appears once the verifier has reported a real sequence length.
+    // Authentication head marker on the relative ruler; it only appears once
+    // the verifier has reported the fixed sequence length.
     cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
     if let Some((text, x, _)) = &lag {
         cr.move_to(*x, 11.0);
         let _ = cr.show_text(text);
+        cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
     }
-    cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
 
     // Playback head is 0 on this ruler.
     cr.set_source_rgb(PLAYBACK_COLOR.0, PLAYBACK_COLOR.1, PLAYBACK_COLOR.2);
@@ -1269,13 +1326,14 @@ mod tests {
         let position = 1_898_000_000 + 618_000_000;
         assert_eq!(head_ns(position, seq_ns), verified_end_ns(&segments));
 
-        // A tampered verdict never moves the verified frontier.
+        // The reported frontier advances even when a sequence fails; the
+        // verdict colour carries the failure.
         let with_bad = [
             segments[0],
             segments[1],
             tampered(1_280_000_000, 1_898_000_000),
         ];
-        assert_eq!(verified_end_ns(&with_bad), 1_258_000_000);
+        assert_eq!(verified_end_ns(&with_bad), 1_898_000_000);
     }
 
     #[test]
@@ -1392,5 +1450,13 @@ fn verdict_at(segments: &[Segment], pts_ns: u64) -> Option<bool> {
     segments
         .iter()
         .find(|segment| pts_ns >= segment.start_ns && pts_ns < segment.end_ns)
-        .map(|segment| !segment.tampered)
+        .and_then(|segment| {
+            if segment.verified {
+                Some(true)
+            } else if segment.tampered {
+                Some(false)
+            } else {
+                None
+            }
+        })
 }

@@ -82,62 +82,72 @@ pub(super) fn handle_event(ui: &PlayerUi, event: PipelineEvent) {
 }
 
 fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
-    let (Ok(start_ns), Ok(end_ns)) = (st.get::<u64>("start-pts"), st.get::<u64>("end-pts")) else {
-        return;
-    };
-    if end_ns <= start_ns {
-        return;
-    }
     ui.meta_dirty.set(true);
 
-    // A verdict can be posted after the pass that produced it was replaced
-    // (loop restart, seek). Drop anything that does not belong to the
-    // current pass instead of adding stale spans.
-    let now = ui
-        .animated_position_ns()
-        .unwrap_or_else(|| ui.playhead.position_ns());
-    if end_ns.abs_diff(now) > 2_000_000_000 {
-        gst::debug!(
-            USAC,
-            "dropping stale segment end_ms={} playhead_ms={}",
-            end_ns / 1_000_000,
-            now / 1_000_000
+    let status = str_field(st, "mediaauth-status");
+    let c2pa_status = str_field(st, "c2pa-status");
+    let verified = matches!(status.as_str(), "valid" | "ok");
+    let invalid = matches!(status.as_str(), "invalid" | "bad" | "fail");
+    // A failed USAC signature is tampering when the C2PA side does not
+    // explain the failure (no manifest, or the media hash mismatches).
+    let tampered = invalid
+        && matches!(
+            c2pa_status.as_str(),
+            "valid" | "not-present" | "c2pa-valid-hash-mismatch"
         );
-        return;
+
+    let mut note = String::new();
+    if let (Ok(start_ns), Ok(end_ns)) = (st.get::<u64>("start-pts"), st.get::<u64>("end-pts"))
+        && end_ns > start_ns
+    {
+        // A verdict can be posted after the pass that produced it was replaced
+        // (loop restart, seek). Drop anything that does not belong to the
+        // current pass instead of adding stale spans.
+        let now = ui
+            .animated_position_ns()
+            .unwrap_or_else(|| ui.playhead.position_ns());
+        if end_ns.saturating_add(250_000_000) < now {
+            gst::debug!(
+                USAC,
+                "dropping stale segment end_ms={} playhead_ms={}",
+                end_ns / 1_000_000,
+                now / 1_000_000
+            );
+            return;
+        }
+        if verified || invalid {
+            ui.timeline
+                .add_segment(start_ns, end_ns, verified, tampered);
+            let (verified_count, total) = ui.timeline.counts();
+            note = match ui.timeline.last_tampered_range() {
+                Some((start, end)) if tampered => format!(
+                    "{} - {} · {verified_count} of {total} verified",
+                    fmt_time(start),
+                    fmt_time(end)
+                ),
+                _ => format!("{verified_count} of {total} segments verified"),
+            };
+            let start_ms = start_ns / 1_000_000;
+            let end_ms = end_ns / 1_000_000;
+            let playhead_ms = ui.playhead.position_ns() / 1_000_000;
+            gst::info!(
+                AUTH,
+                "segment stream=audio start_ms={start_ms} end_ms={end_ms} playhead_ms={playhead_ms} latency_ms={} seq_ms={} mediaauth={} c2pa={}",
+                playhead_ms as i64 - end_ms as i64,
+                ui.timeline.seq_ns() / 1_000_000,
+                status,
+                c2pa_status
+            );
+        }
     }
 
-    let status = st.get::<String>("mediaauth-status").unwrap_or_default();
-    let verified = status == "valid";
-    let tampered = !verified && !status.is_empty();
-    ui.timeline
-        .add_segment(start_ns, end_ns, verified, tampered);
-    let (verified_count, total) = ui.timeline.counts();
-    let note = match ui.timeline.last_tampered_range() {
-        Some((start, end)) if tampered => format!(
-            "{} - {} · {verified_count} of {total} verified",
-            fmt_time(start),
-            fmt_time(end)
-        ),
-        _ => format!("{verified_count} of {total} segments verified"),
-    };
-    let start_ms = start_ns / 1_000_000;
-    let end_ms = end_ns / 1_000_000;
-    let playhead_ms = ui.playhead.position_ns() / 1_000_000;
-    gst::info!(
-        AUTH,
-        "segment stream=audio start_ms={start_ms} end_ms={end_ms} playhead_ms={playhead_ms} latency_ms={} seq_ms={} mediaauth={} c2pa={}",
-        playhead_ms as i64 - end_ms as i64,
-        ui.timeline.seq_ns() / 1_000_000,
-        status,
-        st.get::<String>("c2pa-status").unwrap_or_default()
-    );
     let uid = first_field(st, &["content-uuid", "content-uid"]);
     if !uid.is_empty() {
         ui.authenticity.show_audio_uid(&uid);
     }
     ui.authenticity.show_audio_result(
         &status,
-        &str_field(st, "c2pa-status"),
+        &c2pa_status,
         &str_field(st, "certificate-status"),
         &str_field(st, "error"),
         &note,
@@ -183,9 +193,22 @@ fn update_level(ui: &PlayerUi, st: &gst::Structure) {
     let Some(db) = rms.get(0).and_then(|value| value.get::<f64>().ok()) else {
         return;
     };
-    let pts_ns = st.get::<u64>("timestamp").unwrap_or(0);
+    let Some(pts_ns) = st
+        .get::<u64>("timestamp")
+        .ok()
+        .filter(|pts| *pts != u64::MAX)
+    else {
+        return;
+    };
     if !ui.playhead.on_level(pts_ns) {
         return;
+    }
+    if let Some(pipeline) = ui.pipeline.borrow().as_ref()
+        && pipeline
+            .seek_target_ns()
+            .is_none_or(|target| pts_ns.saturating_add(250_000_000) >= target)
+    {
+        pipeline.clear_seek_target();
     }
     let amp = if db <= -60.0 {
         0.0

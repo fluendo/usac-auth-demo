@@ -22,8 +22,13 @@ impl PlayerUi {
             .map(|pipeline| pipeline.is_playing())
             .unwrap_or(false);
         if playing
+            && self
+                .pipeline
+                .borrow()
+                .as_ref()
+                .is_some_and(|pipeline| !pipeline.is_seeking())
             && self.playhead.levels_seen()
-            && self.playhead.level_stalled(Duration::from_millis(1200))
+            && self.playhead.level_stalled(Duration::from_millis(3000))
         {
             self.playhead.touch_level();
             let path = self.current_path.borrow().clone();
@@ -46,6 +51,8 @@ impl PlayerUi {
             return;
         };
         if position.abs_diff(self.playhead.position_ns()) < 1_000_000 {
+            // Keep display-only easing (auth head, glows) alive while paused.
+            self.timeline.set_position(position);
             return;
         }
         self.update_position(position);
@@ -85,7 +92,7 @@ impl PlayerUi {
         let position = self
             .animated_position_ns()
             .unwrap_or_else(|| self.playhead.position_ns());
-        self.playhead.anchor(position);
+        self.playhead.set_position(position);
 
         self.updating_play.set(true);
         self.player.set_playing(playing);

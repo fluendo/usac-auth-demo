@@ -272,6 +272,21 @@ impl Pipeline {
         }
     }
 
+    pub fn seek_target_ns(&self) -> Option<u64> {
+        self.seek_target
+            .lock()
+            .unwrap()
+            .map(|target| target.nseconds())
+    }
+
+    pub fn clear_seek_target(&self) {
+        *self.seek_target.lock().unwrap() = None;
+    }
+
+    pub fn is_seeking(&self) -> bool {
+        self.seek_target.lock().unwrap().is_some()
+    }
+
     pub fn duration(&self) -> Option<gst::ClockTime> {
         if self.live {
             return None;
