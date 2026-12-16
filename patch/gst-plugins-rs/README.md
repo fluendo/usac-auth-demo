@@ -11,3 +11,11 @@ fails at that step instead of shipping unpatched code.
   unit, so a plain decoder (`fdkaacdec`) can decode a signed stream. Verification
   itself is unchanged; this only affects what is pushed downstream.
   Fragmented (ipf) streams are not stripped.
+- `20-verifier-full-span.patch` — a failed sequence keeps its `start-pts` to
+  `end-pts` span. A malformed or missing authentication extension used to end
+  the sequence on the spot, so `end-pts` was the PTS where parsing gave up and a
+  tampered sequence looked shorter than its neighbours. The sequence now stays
+  open until the next sequence starts or EOS, and the first failure reason is
+  kept instead of being overwritten by "new authentication sequence started
+  before its signature". Fragmented (ipf) streams still report their span at the
+  point of failure.
