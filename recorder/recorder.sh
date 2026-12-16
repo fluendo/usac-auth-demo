@@ -28,7 +28,6 @@ WORK=
 VD=
 AD=
 MANIFEST_DIR=
-BASE=
 UUID=
 UUID_HEX=
 AUDIO_URI=
@@ -38,12 +37,13 @@ VIDEO_MANIFEST=
 
 usage() {
     cat <<'EOF'
-usage: recorder.sh [--devices | --fixture | --input FILE] [options]
+usage: recorder.sh [--devices | --fixture | --input FILE | --ingest] [options]
 
 Modes:
   --devices        capture from a V4L2 camera and PulseAudio source (default)
   --fixture        capture from videotestsrc/audiotestsrc
   --input FILE     transcode any input video to H.265 + USAC
+  --ingest         transcode everything in <media>/ingest into signed mp4s
 
 Options:
   -o, --output FILE    final mp4 path (default: recording-<stamp>.mp4,
@@ -64,6 +64,7 @@ parse_args() {
         case "$1" in
             --devices) MODE=devices; shift ;;
             --fixture) MODE=fixture; shift ;;
+            --ingest) MODE=ingest; shift ;;
             --input)
                 [ $# -ge 2 ] || { usage >&2; exit 2; }
                 MODE=transcode
@@ -120,6 +121,16 @@ validate_args() {
             }
             [ -z "$DURATION" ] || {
                 echo "recorder: --duration is not supported for transcoding yet" >&2
+                exit 2
+            }
+            ;;
+        ingest)
+            [ "$NO_SIGN" = 0 ] || {
+                echo "recorder: --no-sign is not valid with --ingest" >&2
+                exit 2
+            }
+            [ -z "$DURATION" ] || {
+                echo "recorder: --duration is not valid with --ingest" >&2
                 exit 2
             }
             ;;
@@ -266,21 +277,21 @@ capture_streams() {
 
     echo "recorder: capturing -> $WORK (Ctrl+C to stop)"
     # shellcheck disable=SC2086
-    gst-launch-1.0 -e $vsrc \
-        ! video/x-raw,width=1280,height=720,framerate=30/1 \
-        ! videoconvert \
+    gst-launch-1.0 -e $vsrc                                              \
+        ! video/x-raw,width=1280,height=720,framerate=30/1               \
+        ! videoconvert                                                   \
         ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=30 \
-        ! h265parse \
-        ! mp4mux \
-        ! filesink location="$WORK/video.mp4" &
+        ! h265parse                                                      \
+        ! mp4mux                                                         \
+        ! filesink location="$WORK/video.mp4"                            &
     VD=$!
 
     # shellcheck disable=SC2086
-    gst-launch-1.0 -e $asrc \
-        ! audioconvert ! audioresample \
+    gst-launch-1.0 -e $asrc                              \
+        ! audioconvert ! audioresample                   \
         ! audio/x-raw,rate=48000,channels=2,format=S16LE \
-        ! wavenc \
-        ! filesink location="$WORK/audio.wav" &
+        ! wavenc                                         \
+        ! filesink location="$WORK/audio.wav"            &
     AD=$!
 
     # Ctrl+C during live capture should end the recordings, not the script.
@@ -304,20 +315,23 @@ transcode_input() {
     input_uri="file://$input_dir/$(basename -- "$INPUT")"
     echo "recorder: transcoding $INPUT -> $WORK"
 
-    gst-launch-1.0 -e \
-        uridecodebin uri="$input_uri" caps="video/x-raw" \
-        ! videoconvert ! video/x-raw,format=I420 \
-        ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=30 \
-        ! h265parse ! mp4mux \
-        ! filesink location="$WORK/video.mp4" &
+    gst-launch-1.0 -e                                                        \
+        uridecodebin uri="$input_uri" caps="video/x-raw"                     \
+            ! videoconvert                                                   \
+            ! video/x-raw,format=I420                                        \
+            ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=30 \
+            ! h265parse                                                      \
+            ! mp4mux                                                         \
+            ! filesink location="$WORK/video.mp4"                            &
     VD=$!
 
-    gst-launch-1.0 -e \
-        uridecodebin uri="$input_uri" caps="audio/x-raw" \
-        ! audioconvert ! audioresample \
-        ! audio/x-raw,rate=48000,channels=2,format=S16LE \
-        ! wavenc \
-        ! filesink location="$WORK/audio.wav" &
+    gst-launch-1.0 -e                                        \
+        uridecodebin uri="$input_uri" caps="audio/x-raw"     \
+            ! audioconvert                                   \
+            ! audioresample                                  \
+            ! audio/x-raw,rate=48000,channels=2,format=S16LE \
+            ! wavenc                                         \
+            ! filesink location="$WORK/audio.wav"            &
     AD=$!
 
     wait_streams
@@ -348,31 +362,73 @@ mux_unsigned() {
 
 mux_signed() {
     echo "recorder: signing + muxing -> $OUT"
-    gst-launch-1.0 -e \
-        filesrc location="$WORK/audio.m4a" \
-        ! qtdemux \
-        ! audiomediaauthsigner sequence-mode=fixed-length auth-sequence-length=30 \
-            enable-c2pa=true content-uuid="$UUID" \
-            private-key-path="$KEY" public-key-uri="$CRT" \
-            c2pa-manifest-uri-template="$AUDIO_URI" \
-            c2pa-manifest-path="$AUDIO_MANIFEST" \
-            c2pa-manifest-json="{\"claim_generator\":\"usac-auth-demo\",\"title\":\"USAC\\u0020authenticity\\u0020demo\",\"assertions\":[]}" \
-        ! queue \
-        ! mux. \
-        filesrc location="$WORK/video.mp4" \
-        ! qtdemux \
-        ! h265parse \
-        ! dscsigner substream-length=30 \
-            enable-c2pa=true content-uuid="$UUID_HEX" \
-            private-key-path="$KEY" public-key-uri="$CRT" \
-            c2pa-manifest-uri-template="$VIDEO_URI" \
-            c2pa-manifest-path="$VIDEO_MANIFEST" \
-            c2pa-manifest-json="{\"claim_generator\":\"usac-auth-demo\",\"title\":\"USAC\\u0020authenticity\\u0020demo\",\"assertions\":[]}" \
-        ! h265seiinserter \
-        ! queue \
-        ! mux. \
-        mp4mux name=mux \
-        ! filesink location="$OUT"
+    gst-launch-1.0 -e                                         \
+        filesrc location="$WORK/audio.m4a"                    \
+            ! qtdemux                                         \
+            ! audiomediaauthsigner                            \
+                sequence-mode=fixed-length                    \
+                auth-sequence-length=90                       \
+                enable-c2pa=true                              \
+                content-uuid="$UUID"                          \
+                private-key-path="$KEY" public-key-uri="$CRT" \
+                c2pa-manifest-uri-template="$AUDIO_URI"       \
+                c2pa-manifest-path="$AUDIO_MANIFEST"          \
+                c2pa-manifest-json="{\"claim_generator\":\"usac-auth-demo\",\"title\":\"USAC\\u0020authenticity\\u0020demo\",\"assertions\":[]}" \
+            ! queue                                           \
+            ! mux.                                            \
+        filesrc location="$WORK/video.mp4"                    \
+            ! qtdemux                                         \
+            ! h265parse                                       \
+            ! dscsigner                                       \
+                substream-length=30                           \
+                enable-c2pa=true                              \
+                content-uuid="$UUID_HEX"                      \
+                private-key-path="$KEY"                       \
+                public-key-uri="$CRT"                         \
+                c2pa-manifest-uri-template="$VIDEO_URI"       \
+                c2pa-manifest-path="$VIDEO_MANIFEST"          \
+                c2pa-manifest-json="{\"claim_generator\":\"usac-auth-demo\",\"title\":\"USAC\\u0020authenticity\\u0020demo\",\"assertions\":[]}" \
+            ! h265seiinserter                                 \
+            ! queue                                           \
+            ! mux.                                            \
+        mp4mux name=mux                                       \
+            ! filesink location="$OUT"
+}
+
+run_ingest() {
+    ingest_dir=$MEDIA_DIR/ingest
+    [ -d "$ingest_dir" ] || {
+        echo "recorder: ingest directory not found: $ingest_dir" >&2
+        exit 1
+    }
+
+    # Output uses the full input filename so a.mov and a.mp4 never collide and
+    # stripping "-signed.mp4" recovers the source name.
+    ok=0
+    skipped=0
+    failed=0
+    for f in "$ingest_dir"/*; do
+        [ -f "$f" ] || continue
+        name=$(basename -- "$f")
+        case "$name" in
+            .*|*.part|*.tmp) continue ;;
+        esac
+        target=$MEDIA_DIR/${name}-signed.mp4
+        if [ -e "$target" ]; then
+            skipped=$((skipped + 1))
+            echo "recorder: skip (exists): $name"
+            continue
+        fi
+        if sh "$0" --input "$f" -o "$target"; then
+            ok=$((ok + 1))
+        else
+            failed=$((failed + 1))
+            echo "recorder: ingest failed: $name" >&2
+        fi
+    done
+
+    echo "recorder: ingest done: $ok converted, $skipped skipped, $failed failed"
+    [ "$failed" -eq 0 ]
 }
 
 main() {
@@ -380,6 +436,10 @@ main() {
     validate_args
     check_tools
     [ "$NO_SIGN" = 1 ] || check_certs
+    if [ "$MODE" = ingest ]; then
+        run_ingest
+        exit 0
+    fi
     prepare_paths
 
     trap cleanup EXIT
@@ -400,14 +460,14 @@ main() {
         mux_signed
     fi
 
-    echo "recorder: done"
-    echo "  video:    $OUT"
+    echo     "recorder: done"
+    echo     "  media:    $OUT"
     if [ "$NO_SIGN" = 1 ]; then
         echo "  signed:   no"
     else
-        echo "  uuid:     $UUID"
         echo "  audio:    $MANIFEST_DIR/$OUT_BASE.audio-$UUID.c2pa"
         echo "  video:    $MANIFEST_DIR/$OUT_BASE.video-$UUID.c2pa"
+        echo "  uuid:     $UUID"
     fi
 }
 
