@@ -24,6 +24,15 @@ Drop your custom videos in `media/` to make them visible to the application, or 
 ./recorder/recorder.sh --output media/take.mp4 --video /dev/video0 --audio default
 ```
 
+The helper asks the device what it can actually do (many USB webcams only reach
+720p30 in MJPEG, not in raw) and picks a supported format, size and frame rate.
+To see what this machine offers, and which nodes are real cameras rather than
+UVC metadata nodes:
+
+```
+./recorder/recorder.sh --list
+```
+
 ## Developers
 
 ### Docker conveniences
