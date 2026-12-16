@@ -22,6 +22,10 @@ const PX_PER_SECOND: f64 = 128.0;
 /// Keep enough history that widening the window can reveal older bars.
 const KEEP_NS: u64 = 60_000_000_000;
 
+/// Workaround: the auth head and its legend are parked until the timeline
+/// model settles. Flip to `false` to bring them back.
+const DISABLE_AUTH_HEAD: bool = true;
+
 const PLAYBACK_COLOR: (f64, f64, f64) = (0.10, 0.39, 0.96);
 const AUTH_COLOR: (f64, f64, f64) = (0.12, 0.55, 0.35);
 /// Placeholder bar height for the stretch the verifier has not released yet.
@@ -269,6 +273,7 @@ impl Timeline {
         let legend = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         legend.set_halign(gtk::Align::End);
         legend.set_margin_top(2);
+        legend.set_visible(!DISABLE_AUTH_HEAD);
         legend.append(&head_legend(
             "●",
             "legend-auth",
@@ -859,7 +864,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
 
     // Head lines run from the ruler markers down through the waveform. They
     // are stroked before the ruler text so the -2s / 0 labels stay on top.
-    if auth.is_some() {
+    if auth.is_some() && !DISABLE_AUTH_HEAD {
         cr.set_source_rgba(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2, 0.55);
         cr.set_line_width(1.0);
         cr.move_to(auth_x, RULER_LINE_Y);
@@ -1244,7 +1249,9 @@ fn draw_relative_ruler(
     // Authentication head marker on the relative ruler; it only appears once
     // the verifier has reported the fixed sequence length.
     cr.set_source_rgb(AUTH_COLOR.0, AUTH_COLOR.1, AUTH_COLOR.2);
-    if let Some((text, x, _)) = &lag {
+    if let Some((text, x, _)) = &lag
+        && !DISABLE_AUTH_HEAD
+    {
         cr.move_to(*x, 11.0);
         let _ = cr.show_text(text);
         cr.arc(auth_x, line_y - 2.0, 3.0, 0.0, std::f64::consts::TAU);
