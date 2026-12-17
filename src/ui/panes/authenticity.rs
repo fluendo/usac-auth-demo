@@ -230,7 +230,8 @@ impl UidCard {
     }
 }
 
-/// One manifest block: an eyebrow label above its own TITLE / SOURCE / SIGNED-BY card.
+/// One manifest block: an eyebrow label above its TITLE / SOURCE / SIGNED-BY rows.
+/// The card around it belongs to the provenance section, which holds both streams.
 struct ManifestGroup {
     root: gtk::Box,
     title: gtk::Label,
@@ -261,12 +262,8 @@ impl ManifestGroup {
         add_detail(&grid, 1, "SOURCE", &source);
         add_detail(&grid, 2, "SIGNED-BY", &signer);
 
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        card.set_css_classes(&["result-card"]);
-        card.append(&grid);
-
         root.append(&eyebrow);
-        root.append(&card);
+        root.append(&grid);
 
         Self {
             root,
@@ -318,8 +315,18 @@ impl Authenticity {
         let audio = StreamCard::new("Audio", "MHAS", "Unauthentic");
         let uid = UidCard::new();
 
-        let video_manifest = ManifestGroup::new("VIDEO PROVENANCE");
-        let audio_manifest = ManifestGroup::new("AUDIO PROVENANCE");
+        let video_manifest = ManifestGroup::new("VIDEO");
+        let audio_manifest = ManifestGroup::new("AUDIO");
+
+        let provenance_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        provenance_card.set_css_classes(&["result-card"]);
+        provenance_card.append(&video_manifest.root);
+        provenance_card.append(&audio_manifest.root);
+
+        let provenance = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        provenance.set_valign(gtk::Align::Start);
+        provenance.append(&heading_label("PROVENANCE"));
+        provenance.append(&provenance_card);
 
         // Eyebrow plus the three status cards stay one unit; only the gaps between
         // the units below absorb the pane's extra height.
@@ -332,9 +339,7 @@ impl Authenticity {
 
         root.append(&top);
         root.append(&spacer());
-        root.append(&video_manifest.root);
-        root.append(&spacer());
-        root.append(&audio_manifest.root);
+        root.append(&provenance);
 
         Self {
             root,
@@ -412,6 +417,15 @@ fn or_dash(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn heading_label(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .css_classes(["section-label"])
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .build()
 }
 
 fn spacer() -> gtk::Box {
@@ -505,9 +519,5 @@ fn set_if_changed(label: &gtk::Label, text: &str) {
 }
 
 fn or_wait(status: &str) -> &str {
-    if status.is_empty() {
-        "waiting"
-    } else {
-        status
-    }
+    if status.is_empty() { "waiting" } else { status }
 }
