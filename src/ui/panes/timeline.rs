@@ -21,6 +21,10 @@ const GLOW_MS: f64 = 700.0;
 const PX_PER_SECOND: f64 = 128.0;
 /// Keep enough history that widening the window can reveal older bars.
 const KEEP_NS: u64 = 60_000_000_000;
+/// The sliver the signer leaves between one sequence's end and the next
+/// sequence's start: ~20 ms in practice, with room to spare. A wider gap means
+/// a sequence was never reported, not that the signer got slower.
+const SEQUENCE_GAP_NS: u64 = 100_000_000;
 
 /// Workaround: the auth head and its legend are parked until the timeline
 /// model settles. Flip to `false` to bring them back.
@@ -28,7 +32,6 @@ const DISABLE_AUTH_HEAD: bool = true;
 
 const PLAYBACK_COLOR: (f64, f64, f64) = (0.10, 0.39, 0.96);
 const AUTH_COLOR: (f64, f64, f64) = (0.12, 0.55, 0.35);
-/// Placeholder bar height for the stretch the verifier has not released yet.
 
 /// Segment grid before the verifier reports its first sequence length.
 const SEGMENT_LEN_NS: u64 = 2_000_000_000;
@@ -486,27 +489,27 @@ impl Timeline {
             data.last_tampered = Some((segment.start_ns, segment.end_ns));
         }
 
-        // A failed sequence reports how far verification got, not the sequence
-        // width, so only verified spans teach the length.
+        // Only the predicted chips and the parked auth head use these two
+        // numbers; every verdict chip draws itself from its own start and end.
         let span = segment.end_ns.saturating_sub(segment.start_ns);
-        if segment.verified && span > 0 && span <= 5_000_000_000 {
-            data.learned_seq_ns = if data.learned_seq_ns == 0 {
-                span
-            } else {
-                (data.learned_seq_ns as f64 + (span as f64 - data.learned_seq_ns as f64) * 0.2)
-                    .round() as u64
-            };
+
+        // One sequence long: not shorter (a truncated verdict) and not longer
+        // (two sequences reported as one).
+        let one_sequence = {
+            let slot = data.learned_stride_ns;
+            span > 0 && (slot == 0 || (span <= slot && span * 2 >= slot))
+        };
+        if one_sequence {
+            data.learned_seq_ns = average(data.learned_seq_ns, span);
         }
+
+        // One sequence plus the gap before the next one starts. A span covering
+        // two sequences still gives the right delta, so only the gap is checked
+        // against the span; a delta below half the span means the opposite case.
         if let Some(previous_start) = data.last_segment_start_ns {
             let stride = segment.start_ns.saturating_sub(previous_start);
-            if stride >= span && stride <= span + 100_000_000 {
-                data.learned_stride_ns = if data.learned_stride_ns == 0 {
-                    stride
-                } else {
-                    (data.learned_stride_ns as f64
-                        + (stride as f64 - data.learned_stride_ns as f64) * 0.2)
-                        .round() as u64
-                };
+            if stride >= span / 2 && stride <= span + SEQUENCE_GAP_NS {
+                data.learned_stride_ns = average(data.learned_stride_ns, stride);
             }
         }
         data.last_segment_start_ns = Some(
@@ -656,6 +659,19 @@ pub fn fmt_time(ns: u64) -> String {
     }
 }
 
+/// Same clock with hundredths: a sequence is only ~2 s long, so the fractions
+/// inside it are what a verdict card has to show.
+pub fn fmt_time_cs(ns: u64) -> String {
+    let total = ns / 1_000_000_000;
+    let hundredths = (ns / 10_000_000) % 100;
+    let (hours, minutes, seconds) = (total / 3600, (total / 60) % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}.{hundredths:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}.{hundredths:02}")
+    }
+}
+
 /// Authentication head: one learned sequence behind the playhead, continuous
 /// on media PTS. The verifier publishes a verdict one sequence after its
 /// media end, so at arrival (`position == end + seq_ns`) this lands on the
@@ -663,6 +679,15 @@ pub fn fmt_time(ns: u64) -> String {
 /// `-seq_ns` offset.
 fn head_ns(position_ns: u64, seq_ns: u64) -> u64 {
     position_ns.saturating_sub(seq_ns)
+}
+
+/// Leans 20% towards the newest sample so a wrong one washes out.
+fn average(current: u64, sample: u64) -> u64 {
+    if current == 0 {
+        sample
+    } else {
+        (current as f64 + (sample as f64 - current as f64) * 0.2).round() as u64
+    }
 }
 
 /// End of the newest segment drawn green (verified), i.e. the right edge of
@@ -693,7 +718,7 @@ fn snapped_segments(segments: &[Segment]) -> Vec<Segment> {
     for index in 0..snapped.len().saturating_sub(1) {
         let next_start = snapped[index + 1].start_ns;
         let end = snapped[index].end_ns;
-        if next_start > end && next_start - end < 100_000_000 {
+        if next_start > end && next_start - end < SEQUENCE_GAP_NS {
             snapped[index].end_ns = next_start;
         }
     }
@@ -1029,7 +1054,7 @@ fn draw_period_chips(
         // A failed sequence stops where verification failed: its span runs to
         // the next sequence, so the chip keeps the width of its neighbours.
         let visual_end = match next_start {
-            Some(next) if !segment.verified || next - segment.end_ns < 100_000_000 => next,
+            Some(next) if !segment.verified || next - segment.end_ns < SEQUENCE_GAP_NS => next,
             _ => segment.end_ns,
         };
         let x2 = x_of(visual_end as i64);
@@ -1047,8 +1072,8 @@ fn draw_period_chips(
             border,
             &format!(
                 "{} - {}",
-                fmt_time(segment.start_ns),
-                fmt_time(if segment.verified {
+                fmt_time_cs(segment.start_ns),
+                fmt_time_cs(if segment.verified {
                     segment.end_ns
                 } else {
                     visual_end
@@ -1216,7 +1241,7 @@ fn draw_relative_ruler(
     // Head marker label: fixed `-seq_ns` text, only once the real sequence
     // length is known. Grid labels that would touch it or the playhead "0"
     // label are dropped, not shifted, so nothing overlaps.
-    let lag = known_seq_ns.map(|seq_ns| {
+    let lag = known_seq_ns.filter(|_| !DISABLE_AUTH_HEAD).map(|seq_ns| {
         let text = lag_label(seq_ns);
         let width_px = text.len() as f64 * 5.0;
         let x = (auth_x - width_px / 2.0).clamp(0.0, (width - width_px).max(0.0));
@@ -1224,11 +1249,13 @@ fn draw_relative_ruler(
     });
     let zero_width = 5.0;
     let zero_x = (playback_x - zero_width / 2.0).clamp(0.0, (width - zero_width).max(0.0));
+    // Only a real overlap hides a grid label: the -2s tick sits close to the
+    // playhead by design and must stay visible.
     let clear_of_markers = |lx: f64, lw: f64| {
-        let clear_of_zero = lx + lw + 30.0 <= zero_x || zero_x + zero_width + 30.0 <= lx;
+        let clear_of_zero = lx + lw + 4.0 <= zero_x || zero_x + zero_width + 4.0 <= lx;
         let clear_of_lag = lag
             .as_ref()
-            .is_none_or(|(_, mx, mw)| lx + lw + 30.0 <= *mx || *mx + *mw + 30.0 <= lx);
+            .is_none_or(|(_, mx, mw)| lx + lw + 4.0 <= *mx || *mx + *mw + 4.0 <= lx);
         clear_of_zero && clear_of_lag
     };
 
