@@ -24,7 +24,7 @@ const FILE_PIPELINE: &str = r#"
         ! videoconvert
         ! gtk4paintablesink name=video_sink
     demux.audio_0
-        ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000
+        ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0
         ! audiomediaauthverifier name=audiomediaauthverifier
         ! fdkaacdec
         ! audioconvert name=audio_convert
