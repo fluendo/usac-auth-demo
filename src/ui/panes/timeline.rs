@@ -71,6 +71,11 @@ struct TimelineData {
     /// Sequence width learned from the first verifier message; survives
     /// reset/seek/loop of the same file.
     learned_seq_ns: u64,
+    /// The verifier reported a run of access units with no sequence open. After
+    /// a seek that is the fragment between the landing keyframe and the next
+    /// sequence start, which never gets a verdict of its own. Survives the
+    /// reset that the landing triggers.
+    orphan_pending: bool,
 }
 
 pub struct TamperControl {
@@ -299,6 +304,7 @@ impl Timeline {
             tamper_events: Vec::new(),
             glows: Vec::new(),
             learned_seq_ns: 0,
+            orphan_pending: false,
         }));
 
         let area = gtk::DrawingArea::new();
@@ -451,6 +457,22 @@ impl Timeline {
         };
         {
             let mut data = self.data.borrow_mut();
+            // The fragment carries no verdict: draw it as a failed sequence from
+            // the landing to where this one starts. It must not teach the width.
+            if std::mem::take(&mut data.orphan_pending) {
+                let (from, to) = (data.pass_start_ns, start_ns);
+                if to > from {
+                    data.segments.push(Segment {
+                        start_ns: from,
+                        end_ns: to,
+                        verified: false,
+                        tampered: true,
+                    });
+                    data.segments.sort_by_key(|segment| segment.start_ns);
+                    data.segment_total += 1;
+                    data.last_tampered = Some((from, to));
+                }
+            }
             if data.segments.iter().any(|existing| {
                 existing.start_ns == segment.start_ns && existing.end_ns == segment.end_ns
             }) {
@@ -459,6 +481,17 @@ impl Timeline {
             Self::insert_segment(&mut data, segment);
         }
         self.area.queue_draw();
+    }
+
+    /// The verifier saw access units with no sequence open: remember that the
+    /// stretch before the next verdict has no verdict of its own.
+    pub fn note_orphan(&self) {
+        self.data.borrow_mut().orphan_pending = true;
+    }
+
+    /// A new seek starts: any fragment noticed by the previous one is stale.
+    pub fn seek_started(&self) {
+        self.data.borrow_mut().orphan_pending = false;
     }
 
     fn insert_segment(data: &mut TimelineData, segment: Segment) {

@@ -134,6 +134,7 @@ impl PlayerUi {
         // The timeline is reset on the first level after the seek: key-unit
         // seeking lands on a keyframe, not on the requested time.
         let ns = gst::ClockTime::from_seconds_f64(secs.max(0.0)).nseconds();
+        self.timeline.seek_started();
         self.playhead.seek(ns);
         self.last_ui_text
             .set(Instant::now() - Duration::from_secs(1));

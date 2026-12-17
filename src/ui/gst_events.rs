@@ -96,6 +96,12 @@ fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
             "valid" | "not-present" | "c2pa-valid-hash-mismatch"
         );
 
+    // The verifier reports access units with no sequence open; it has no span
+    // for them, which is exactly the fragment a keyframe seek leaves behind.
+    if invalid && st.get::<u64>("start-pts").is_err() {
+        ui.timeline.note_orphan();
+    }
+
     let mut note = String::new();
     if let (Ok(start_ns), Ok(end_ns)) = (st.get::<u64>("start-pts"), st.get::<u64>("end-pts"))
         && end_ns > start_ns
