@@ -746,18 +746,19 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let x_raw = |ns: i64| ((ns - window_start) as f64 / span_ns as f64) * width;
     let x_of = |ns: i64| x_raw(ns).clamp(0.0, width);
 
-    // One connector per verdict chip, at the same left-edge x the chip uses.
-    let mut connectors: Vec<(u64, f64)> = Vec::new();
-    for segment in &shown {
-        if segment.end_ns as i64 <= window_start || (segment.start_ns as i64) >= window_end {
-            continue;
-        }
-        connectors.push((segment.start_ns, x_of(segment.start_ns as i64)));
-    }
-    // The run's first chip is the video start: it gets no connector.
-    if let Some(first) = connectors.iter().map(|chip| chip.0).min() {
-        connectors.retain(|chip| chip.0 > first);
-    }
+    // Both arms of every verdict chip: one at each edge, so a card is tied to
+    // the waveform on either side. Neighbours share an edge after snapping, so
+    // the x positions are deduplicated.
+    let mut connectors: Vec<f64> = snapped
+        .iter()
+        .filter(|segment| {
+            segment.end_ns as i64 > window_start && (segment.start_ns as i64) < window_end
+        })
+        .flat_map(|segment| [segment.start_ns, segment.end_ns])
+        .map(|ns| x_of(ns as i64))
+        .collect();
+    connectors.sort_by(|a, b| a.total_cmp(b));
+    connectors.dedup_by(|a, b| (*a - *b).abs() < 0.5);
 
     // Short connectors behind the bars: they run from the chips row's top edge
     // up through the axis gap and stop level with the axis ticks, so the
@@ -769,7 +770,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let _ = cr.clip();
     cr.set_source_rgba(0.847, 0.871, 0.910, 0.9);
     cr.set_line_width(1.0);
-    for (_, x) in connectors {
+    for x in connectors {
         cr.move_to(x, boundary_top);
         cr.line_to(x, boundary_bottom);
     }
