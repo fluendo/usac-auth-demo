@@ -74,7 +74,7 @@ impl PlayerUi {
 
         gst::info!(
             CONTROL,
-            "{}: status control={} file={} position={} position_ms={} head_ms={} frontier_ms={} green_end_ms={} seq_ms={} stride_ms={} auth_offset_ms={} last_pts_ms={} clock_lead_ms={} level_age_ms={} playing={} tamper={} volume={:.2} muted={} gain={} bar={} gap={} cap={} autoplay={} dirty={} verified={}/{} fps={:.0} vfps={:.1}",
+            "{}: status control={} file={} position={} position_ms={} head_ms={} frontier_ms={} green_end_ms={} seq_ms={} auth_offset_ms={} last_pts_ms={} clock_lead_ms={} level_age_ms={} playing={} tamper={} volume={:.2} muted={} gain={} bar={} gap={} cap={} autoplay={} dirty={} verified={}/{} fps={:.0} vfps={:.1}",
             self.instance,
             self.control.path.display(),
             file,
@@ -84,7 +84,6 @@ impl PlayerUi {
             frontier_ms,
             green_end_ms,
             self.timeline.seq_ns() / 1_000_000,
-            self.timeline.stride_ns() / 1_000_000,
             self.timeline.auth_offset_ns() / 1_000_000,
             self.playhead.last_pts_ns() / 1_000_000,
             self.playhead.clock_lead_ns() / 1_000_000,
