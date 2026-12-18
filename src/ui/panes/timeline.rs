@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gtk::cairo::{Context, FontSlant, FontWeight};
 use gtk::prelude::*;
 
+use crate::USAC;
 use crate::persistence::{
     DEFAULT_LEVEL_BAR_GAP, DEFAULT_LEVEL_BAR_MS, DEFAULT_LEVEL_CAP, DEFAULT_LEVEL_GAIN,
 };
@@ -397,6 +398,13 @@ impl Timeline {
     pub fn reset(&self, position_ns: u64) {
         {
             let mut data = self.data.borrow_mut();
+            gst::debug!(
+                USAC,
+                "timeline reset at {} ms ({} bars, {} segments dropped)",
+                position_ns / 1_000_000,
+                data.bars.len(),
+                data.segments.len()
+            );
             data.bars.clear();
             data.segments.clear();
             data.verified_total = 0;
@@ -421,6 +429,12 @@ impl Timeline {
     }
 
     pub fn push_level(&self, pts_ns: u64, amp: f64) {
+        gst::trace!(
+            USAC,
+            "bar {} ms amp {amp:.3} (pass start {} ms)",
+            pts_ns / 1_000_000,
+            self.data.borrow().pass_start_ns / 1_000_000
+        );
         {
             let mut data = self.data.borrow_mut();
             push_bar(&mut data.bars, pts_ns, amp);
@@ -446,7 +460,17 @@ impl Timeline {
     /// variable, so shifting chips by the playhead at arrival put them ahead of
     /// the bars they colour and made the frontier lie.
     pub fn add_segment(&self, start_ns: u64, end_ns: u64, verified: bool, tampered: bool) {
-        if end_ns <= start_ns || end_ns < self.data.borrow().pass_start_ns {
+        // A verdict that starts before the pass began was produced for the pass
+        // that the seek replaced; it must not be drawn, nor consume the orphan
+        // notice of this one.
+        if end_ns <= start_ns || start_ns < self.data.borrow().pass_start_ns {
+            gst::debug!(
+                USAC,
+                "segment {}..{} ms dropped (pass start {} ms)",
+                start_ns / 1_000_000,
+                end_ns / 1_000_000,
+                self.data.borrow().pass_start_ns / 1_000_000
+            );
             return;
         }
         let segment = Segment {
@@ -461,6 +485,13 @@ impl Timeline {
             // the landing to where this one starts. It must not teach the width.
             if std::mem::take(&mut data.orphan_pending) {
                 let (from, to) = (data.pass_start_ns, start_ns);
+                gst::debug!(
+                    USAC,
+                    "orphan fragment {}..{} ms (pass start {} ms)",
+                    from / 1_000_000,
+                    to / 1_000_000,
+                    data.pass_start_ns / 1_000_000
+                );
                 if to > from {
                     data.segments.push(Segment {
                         start_ns: from,
@@ -476,8 +507,20 @@ impl Timeline {
             if data.segments.iter().any(|existing| {
                 existing.start_ns == segment.start_ns && existing.end_ns == segment.end_ns
             }) {
+                gst::debug!(
+                    USAC,
+                    "segment {}..{} ms already known",
+                    start_ns / 1_000_000,
+                    end_ns / 1_000_000
+                );
                 return;
             }
+            gst::debug!(
+                USAC,
+                "segment {}..{} ms verified={verified} tampered={tampered}",
+                start_ns / 1_000_000,
+                end_ns / 1_000_000
+            );
             Self::insert_segment(&mut data, segment);
         }
         self.area.queue_draw();
