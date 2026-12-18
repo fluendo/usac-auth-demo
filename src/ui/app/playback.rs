@@ -12,9 +12,9 @@ use crate::{CONTROL, USAC};
 
 /// Levels missing for this long after a seek means the pipeline parked: a
 /// healthy seek delivers its first level well inside this.
-const STALL: Duration = Duration::from_millis(700);
+const STALL: Duration = Duration::from_millis(400);
 /// Levels missing for this long despite the nudge means rebuild the pipeline.
-const REOPEN_STALL: Duration = Duration::from_millis(1500);
+const REOPEN_STALL: Duration = Duration::from_millis(900);
 /// A parked seek re-parks on the same access unit, so the fallback asks for an
 /// earlier position: one GOP back lands on a different keyframe.
 const FALLBACK_BACK_NS: u64 = 2_000_000_000;
