@@ -312,7 +312,7 @@ impl Authenticity {
             .build();
 
         let video = StreamCard::new("Video", "DSC", "Unauthentic");
-        let audio = StreamCard::new("Audio", "MHAS", "Unauthentic");
+        let audio = StreamCard::new("Audio", "MediaAuth", "Unauthentic");
         let uid = UidCard::new();
 
         let video_manifest = ManifestGroup::new("VIDEO");
@@ -519,5 +519,9 @@ fn set_if_changed(label: &gtk::Label, text: &str) {
 }
 
 fn or_wait(status: &str) -> &str {
-    if status.is_empty() { "waiting" } else { status }
+    if status.is_empty() {
+        "waiting"
+    } else {
+        status
+    }
 }
