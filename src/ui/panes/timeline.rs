@@ -40,6 +40,8 @@ struct Segment {
     pub end_ns: u64,
     pub verified: bool,
     pub tampered: bool,
+    /// Not a verdict: a stretch the verifier never opened a sequence for.
+    pub unverifiable: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -483,6 +485,7 @@ impl Timeline {
             end_ns,
             verified,
             tampered,
+            unverifiable: false,
         };
         {
             let mut data = self.data.borrow_mut();
@@ -503,6 +506,7 @@ impl Timeline {
                         end_ns: to,
                         verified: false,
                         tampered: true,
+                        unverifiable: true,
                     });
                     data.segments.sort_by_key(|segment| segment.start_ns);
                     data.segment_total += 1;
@@ -862,7 +866,10 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     cr.rectangle(0.0, wave_top, width, wave_h);
     let _ = cr.clip();
 
-    for segment in &shown {
+    // A failed stretch keeps a faint red wash behind its bars; the bars
+    // themselves already carry the verdict colour. Snapped spans are used so
+    // the wash of neighbouring sequences meets instead of leaving a sliver.
+    for segment in &snapped {
         if !segment.tampered
             || segment.end_ns as i64 <= window_start
             || segment.start_ns as i64 >= window_end
@@ -873,16 +880,6 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         cr.set_source_rgba(0.85, 0.27, 0.27, 0.08);
         cr.rectangle(x1, wave_top, (x2 - x1).max(1.0), wave_h);
         let _ = cr.fill();
-
-        cr.set_source_rgba(0.85, 0.27, 0.27, 0.55);
-        cr.set_line_width(1.5);
-        for x in [x1, x2] {
-            cr.move_to(x, wave_top + 1.0);
-            cr.line_to(x, wave_top + 9.0);
-            cr.move_to(x, wave_top + wave_h - 1.0);
-            cr.line_to(x, wave_top + wave_h - 9.0);
-        }
-        let _ = cr.stroke();
     }
 
     cr.set_source_rgba(0.78, 0.82, 0.87, 0.6);
@@ -1031,6 +1028,13 @@ fn draw_period_chips(
                 (0.72, 0.92, 0.82),
                 (0.12, 0.55, 0.35),
                 "Verified",
+            )
+        } else if segment.unverifiable {
+            (
+                (1.0, 0.96, 0.96),
+                (0.96, 0.80, 0.80),
+                (0.84, 0.19, 0.19),
+                "Unverifiable",
             )
         } else if segment.tampered {
             (
@@ -1327,6 +1331,7 @@ mod tests {
             end_ns,
             verified: true,
             tampered: false,
+            unverifiable: false,
         }
     }
 
@@ -1336,6 +1341,7 @@ mod tests {
             end_ns,
             verified: false,
             tampered: true,
+            unverifiable: false,
         }
     }
 
