@@ -278,7 +278,6 @@ capture_streams() {
     echo "recorder: capturing -> $WORK (Ctrl+C to stop)"
     # shellcheck disable=SC2086
     gst-launch-1.0 -e $vsrc                                              \
-        ! video/x-raw,width=1280,height=720,framerate=30/1               \
         ! videoconvert                                                   \
         ! x265enc tune=zerolatency speed-preset=ultrafast key-int-max=30 \
         ! h265parse                                                      \
@@ -301,7 +300,9 @@ capture_streams() {
 }
 
 capture_devices() {
-    capture_streams "v4l2src device=$VIDEO" "pulsesrc device=$AUDIO"
+    vsrc="v4l2src device=$VIDEO ! video/x-raw,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1"
+    asrc="pulsesrc device=$AUDIO"
+    capture_streams "$vsrc" "$asrc"
 }
 
 capture_fixture() {
