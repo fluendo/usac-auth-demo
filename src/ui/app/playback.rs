@@ -182,6 +182,10 @@ impl PlayerUi {
     pub(super) fn seek(&self, secs: f64) {
         self.last_seek.set(Instant::now());
         self.playhead.touch_level();
+        // A seek starts a new pass: tampering has to apply from the landing,
+        // not from wherever it was switched on. Without this, seeking back
+        // before that point played untampered audio with the switch still on.
+        self.tamper.reset_pass();
         if let Some(pipeline) = self.pipeline.borrow().as_ref()
             && let Err(err) = pipeline.seek(secs)
         {
