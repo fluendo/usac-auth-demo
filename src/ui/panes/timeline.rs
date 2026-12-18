@@ -1027,7 +1027,7 @@ fn draw_period_chips(
                 (0.95, 0.99, 0.97),
                 (0.72, 0.92, 0.82),
                 (0.12, 0.55, 0.35),
-                "Verified",
+                "Authentic",
             )
         } else if segment.unverifiable {
             (
@@ -1041,7 +1041,7 @@ fn draw_period_chips(
                 (1.0, 0.96, 0.96),
                 (0.96, 0.80, 0.80),
                 (0.84, 0.19, 0.19),
-                "Tampered",
+                "Unauthentic",
             )
         } else {
             (
