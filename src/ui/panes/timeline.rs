@@ -429,6 +429,11 @@ impl Timeline {
     }
 
     pub fn push_level(&self, pts_ns: u64, amp: f64) {
+        // A flush seek leaves level messages from before the landing in flight.
+        // They would draw bars no verdict can ever cover, so drop them.
+        if pts_ns < self.data.borrow().pass_start_ns {
+            return;
+        }
         gst::trace!(
             USAC,
             "bar {} ms amp {amp:.3} (pass start {} ms)",
