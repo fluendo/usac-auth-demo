@@ -288,6 +288,8 @@ capture_streams() {
     # shellcheck disable=SC2086
     gst-launch-1.0 -e $asrc                              \
         ! audioconvert ! audioresample                   \
+        ! audiocheblimit mode=high-pass cutoff=30        \
+        ! audioconvert ! audioresample                   \
         ! audio/x-raw,rate=48000,channels=2,format=S16LE \
         ! wavenc                                         \
         ! filesink location="$WORK/audio.wav"            &
