@@ -15,7 +15,7 @@ Build and run the player GUI application via Docker:
 
 ```
 docker compose build
-docker compose up
+docker compose run player
 ```
 
 This will spawn a graphical multimedia player with authentication labels and an audio time series.
@@ -25,9 +25,10 @@ The player takes media files that are volumed into the container from the [media
 
 ### Ingesting files
 
-The easiest way to provide the player with files is to drop pre-existing videos in [media/ingest](media/ingest/) and then run:
+The easiest way to provide the player with files is to drop pre-existing videos in [media/ingest](media/ingest/) and then run the ingest command:
 
 ```
+cp ~/Videos/foo.mp4 media/ingest/
 docker compose run ingest
 ```
 
@@ -40,19 +41,19 @@ Alternatively, you can directly run the [recorder](recorder/recorder.sh) script 
 
 ```
 # record camera + microphone
-./recorder/recorder.sh --devices -o /usac/media/take.mp4
+docker compose run recorder --devices -o "/usac/media/$(date '+%F_%H:%M:%S').mp4"
 
 # synthetic test clip rather than cam/mic
-./recorder/recorder.sh --fixture --duration 10 -o /usac/media/test.mp4
+docker compose run recorder --fixture --duration 10 -o /usac/media/fixture.mp4
 
-# transcode an existing video
-./recorder/recorder.sh --input /usac/media/raw.mp4
+# transcode and sign an existing video
+docker compose run recorder --input /usac/media/raw.mp4
 
 # see full help
-./recorder/recorder.sh --help
+docker compose run recorder --help
 ```
 
-All output files will get their C2PA sidecars flat next to the transcoded output mp4: `<name>.mp4.audio-<uuid>.c2pa` and `<name>.mp4.video-<uuid>.c2pa`.
+All output files will get their C2PA sidecars flat next to the transcoded output mp4: `<name>.mp4.audio-<uuid>.c2pa` and `<name>.mp4.video-<uuid>.c2pa`. Do not move or rename these files.
 
 ## For developers
 
