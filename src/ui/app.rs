@@ -45,6 +45,12 @@ pub struct PlayerUi {
     last_ui_text: Cell<Instant>,
     pending_seek: Cell<Option<f64>>,
     last_seek: Cell<Instant>,
+    last_seek_target: Cell<Option<f64>>,
+    pub(super) seek_nudged: Cell<bool>,
+    /// Set once the behind-the-target fallback was tried for this seek.
+    pub(super) seek_fallback_used: Cell<bool>,
+    /// A seek to apply once the rebuilt pipeline is playing again.
+    pub(super) resume_seek: Cell<Option<f64>>,
     updating_seek: Cell<bool>,
     updating_play: Cell<bool>,
     pub(super) meta_dirty: Cell<bool>,
@@ -161,6 +167,10 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
         last_ui_text: Cell::new(Instant::now() - Duration::from_secs(1)),
         pending_seek: Cell::new(None),
         last_seek: Cell::new(Instant::now() - SEEK_THROTTLE),
+        last_seek_target: Cell::new(None),
+        seek_nudged: Cell::new(false),
+        seek_fallback_used: Cell::new(false),
+        resume_seek: Cell::new(None),
         updating_seek: Cell::new(false),
         updating_play: Cell::new(false),
         meta_dirty: Cell::new(false),
@@ -226,6 +236,17 @@ impl PlayerUi {
     fn poll(&self) {
         self.drain_control();
         self.flush_pending_seek();
+        self.watch_stall();
+        if let Some(secs) = self.resume_seek.get()
+            && self
+                .pipeline
+                .borrow()
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.is_playing())
+        {
+            self.resume_seek.set(None);
+            self.seek(secs);
+        }
 
         let events = {
             let pipeline = self.pipeline.borrow();

@@ -244,6 +244,11 @@ impl Pipeline {
                 && matches!(self.pipeline.pending_state(), gst::State::Playing))
     }
 
+    /// True while playback was asked for, whatever state the pipeline is in.
+    pub fn wants_playing(&self) -> bool {
+        self.wants_playing.load(Ordering::SeqCst)
+    }
+
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -283,10 +288,6 @@ impl Pipeline {
         *self.seek_target.lock().unwrap() = None;
     }
 
-    pub fn is_seeking(&self) -> bool {
-        self.seek_target.lock().unwrap().is_some()
-    }
-
     pub fn duration(&self) -> Option<gst::ClockTime> {
         if self.live {
             return None;
@@ -312,7 +313,8 @@ impl Pipeline {
 
     /// Ask for the state playback wants. The initial transition may have
     /// completed before the branches existed, and a bin does not retry it.
-    fn resume_wanted(&self) {
+    /// Re-assert the state playback wants; a flush seek can park the pipeline.
+    pub fn resume_wanted(&self) {
         let target = if self.wants_playing.load(Ordering::SeqCst) {
             gst::State::Playing
         } else {

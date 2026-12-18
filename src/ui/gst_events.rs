@@ -99,6 +99,11 @@ fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
     // The verifier reports access units with no sequence open; it has no span
     // for them, which is exactly the fragment a keyframe seek leaves behind.
     if invalid && st.get::<u64>("start-pts").is_err() {
+        gst::debug!(
+            USAC,
+            "orphan notice at playhead {} ms",
+            ui.playhead.position_ns() / 1_000_000
+        );
         ui.timeline.note_orphan();
     }
 
@@ -209,11 +214,18 @@ fn update_level(ui: &PlayerUi, st: &gst::Structure) {
     if !ui.playhead.on_level(pts_ns) {
         return;
     }
+    ui.seek_nudged.set(false);
+    ui.seek_fallback_used.set(false);
     // Start the new pass where playback actually resumed, not where it was
     // asked to: a key-unit seek lands on an earlier keyframe.
     if let Some(pipeline) = ui.pipeline.borrow().as_ref()
         && pipeline.seek_target_ns().is_some()
     {
+        gst::debug!(
+            USAC,
+            "seek landed at {} ms (target cleared)",
+            pts_ns / 1_000_000
+        );
         pipeline.clear_seek_target();
         ui.timeline.reset(pts_ns);
         ui.authenticity.reset();

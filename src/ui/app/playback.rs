@@ -10,35 +10,81 @@ use crate::gst::pipeline::Pipeline;
 use crate::ui::panes::timeline::fmt_time;
 use crate::{CONTROL, USAC};
 
+/// Levels missing for this long after a seek means the pipeline parked: a
+/// healthy seek delivers its first level well inside this.
+const STALL: Duration = Duration::from_millis(700);
+/// Levels missing for this long despite the nudge means rebuild the pipeline.
+const REOPEN_STALL: Duration = Duration::from_millis(1500);
+/// A parked seek re-parks on the same access unit, so the fallback asks for an
+/// earlier position: one GOP back lands on a different keyframe.
+const FALLBACK_BACK_NS: u64 = 2_000_000_000;
+
 impl PlayerUi {
-    pub(super) fn animate(&self) {
-        // A lost EOS (rapid seek landing on the end of the file) leaves the
-        // pipeline parked at the end with no events. If audio levels stop
-        // while playing, restart the file the same way EOS does.
+    /// Watchdog for a pipeline that parked after a seek.
+    ///
+    /// It lives on the 16 ms timer, not the frame clock: a stalled pipeline
+    /// stops repainting, so `animate` would never run again.
+    pub(super) fn watch_stall(&self) {
         let playing = self
             .pipeline
             .borrow()
             .as_ref()
-            .map(|pipeline| pipeline.is_playing())
+            .map(|pipeline| pipeline.wants_playing())
             .unwrap_or(false);
-        if playing
-            && self
-                .pipeline
-                .borrow()
-                .as_ref()
-                .is_some_and(|pipeline| !pipeline.is_seeking())
-            && self.playhead.levels_seen()
-            && self.playhead.level_stalled(Duration::from_millis(3000))
-        {
+        let seen = self.playhead.levels_seen();
+        let stalled = self.playhead.level_stalled(STALL);
+        if stalled {
+            gst::trace!(
+                USAC,
+                "watch: wants={playing} seen={seen} stalled={stalled} since_seek={:.2}s",
+                self.last_seek.get().elapsed().as_secs_f64()
+            );
+        }
+        if !playing || !seen || !stalled {
+            return;
+        }
+        // A flush seek can park the pipeline in PAUSED with the seek target still
+        // set, so `is_seeking` must not silence recovery.
+        let since_seek = self.last_seek.get().elapsed();
+        if since_seek > STALL && !self.seek_nudged.replace(true) {
+            if let Some(pipeline) = self.pipeline.borrow().as_ref() {
+                gst::warning!(
+                    USAC,
+                    "no levels {:.1}s after a seek, re-asserting PLAYING",
+                    since_seek.as_secs_f64()
+                );
+                pipeline.resume_wanted();
+            }
+        }
+        if self.playhead.level_stalled(REOPEN_STALL) {
             self.playhead.touch_level();
             let path = self.current_path.borrow().clone();
             if let Some(path) = path {
-                gst::warning!(USAC, "playback stalled, reopening {}", path.display());
+                // A parked seek re-parks on the same access unit, so ask for an
+                // earlier position once; if that also parks, restart instead of
+                // looping.
+                let target = self.last_seek_target.get();
+                let behind = target
+                    .filter(|secs| *secs > 1.0)
+                    .filter(|_| !self.seek_fallback_used.replace(true))
+                    .map(|secs| (secs - FALLBACK_BACK_NS as f64 / 1e9).max(0.0));
+                gst::warning!(
+                    USAC,
+                    "playback stalled, reopening {}{}",
+                    path.display(),
+                    behind.map_or_else(
+                        || " from the start".to_string(),
+                        |secs| format!(" and seeking to {secs:.2}s")
+                    )
+                );
                 self.reset_timeline();
                 self.open_file(path, true);
-                return;
+                self.resume_seek.set(behind);
             }
         }
+    }
+
+    pub(super) fn animate(&self) {
         self.frames.set(self.frames.get() + 1);
         let elapsed = self.fps_since.get().elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -118,6 +164,18 @@ impl PlayerUi {
             self.pending_seek.set(Some(secs));
             return;
         }
+        // Do not stack a flush on a seek that has not landed yet: a burst of
+        // them is what leaves the pipeline parked. The watchdog takes over if
+        // the landing never comes.
+        let landing = self
+            .pipeline
+            .borrow()
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.seek_target_ns().is_some());
+        if landing && self.last_seek.get().elapsed() < Duration::from_millis(1500) {
+            self.pending_seek.set(Some(secs));
+            return;
+        }
         self.seek(secs);
     }
 
@@ -134,6 +192,9 @@ impl PlayerUi {
         // The timeline is reset on the first level after the seek: key-unit
         // seeking lands on a keyframe, not on the requested time.
         let ns = gst::ClockTime::from_seconds_f64(secs.max(0.0)).nseconds();
+        self.last_seek_target.set(Some(secs.max(0.0)));
+        self.seek_nudged.set(false);
+        self.seek_fallback_used.set(false);
         self.timeline.seek_started();
         self.playhead.seek(ns);
         self.last_ui_text
