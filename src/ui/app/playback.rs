@@ -140,6 +140,10 @@ impl PlayerUi {
             .unwrap_or_else(|| self.playhead.position_ns());
         self.playhead.set_position(position);
 
+        if playing {
+            self.playhead.touch_level();
+        }
+
         self.updating_play.set(true);
         self.player.set_playing(playing);
         self.updating_play.set(false);
