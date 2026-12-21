@@ -16,7 +16,7 @@ const FILE_PIPELINE: &str = r#"
     filesrc name=src
         ! qtdemux name=demux
     demux.video_0
-        ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0
+        ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000
         ! h265parse
         ! video/x-h265,alignment=au
         ! dscverifier name=dscverifier
