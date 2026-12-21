@@ -42,6 +42,9 @@ pub struct PlayerUi {
     certs_dir: PathBuf,
     pub(super) current_path: RefCell<Option<PathBuf>>,
     pub(super) playhead: Playhead,
+    /// Audio verdicts the verifier produced ahead of the playhead, in arrival
+    /// order, held until the playhead reaches their end.
+    pub(super) pending_audio: RefCell<std::collections::VecDeque<(u64, gst::Structure)>>,
     last_ui_text: Cell<Instant>,
     pending_seek: Cell<Option<f64>>,
     last_seek: Cell<Instant>,
@@ -171,6 +174,7 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
         certs_dir: args.certs_dir.clone(),
         current_path: RefCell::new(None),
         playhead: Playhead::new(),
+        pending_audio: RefCell::new(std::collections::VecDeque::new()),
         last_ui_text: Cell::new(Instant::now() - Duration::from_secs(1)),
         pending_seek: Cell::new(None),
         last_seek: Cell::new(Instant::now() - SEEK_THROTTLE),

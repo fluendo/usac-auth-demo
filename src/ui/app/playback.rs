@@ -199,6 +199,9 @@ impl PlayerUi {
         self.last_seek.set(Instant::now());
         self.playhead.touch_level();
         self.arm_video_fragment();
+        // Verdicts still waiting for the playhead belong to the pass this seek
+        // replaces.
+        self.pending_audio.borrow_mut().clear();
         // A seek starts a new pass: tampering has to apply from the landing,
         // not from wherever it was switched on. Without this, seeking back
         // before that point played untampered audio with the switch still on.
@@ -308,6 +311,7 @@ impl PlayerUi {
     pub(in crate::ui) fn reset_timeline(&self) {
         self.playhead.reset();
         self.arm_video_fragment();
+        self.pending_audio.borrow_mut().clear();
         self.pending_seek.set(None);
         self.timeline.reset(0);
         self.authenticity.reset();
@@ -329,9 +333,29 @@ impl PlayerUi {
         self.meta_dirty.set(true);
     }
 
+    /// Apply the audio verdicts whose end the playhead has just reached.
+    pub(super) fn drain_audio_verdicts(&self, position_ns: u64) {
+        loop {
+            let due = {
+                let mut pending = self.pending_audio.borrow_mut();
+                match pending.front() {
+                    Some((end_ns, _)) if *end_ns <= position_ns => pending.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some((_, structure)) = due else {
+                break;
+            };
+            crate::ui::gst_events::apply_audio(self, &structure);
+        }
+    }
+
     pub(super) fn update_position(&self, position_ns: u64) {
         let previous = self.playhead.advance_position(position_ns);
         self.timeline.set_position(position_ns);
+        // Apply the verdicts the verifier produced early now that the playhead
+        // has reached them.
+        self.drain_audio_verdicts(position_ns);
 
         // Text and slider do not need frame rate; heads still do.
         let jump = position_ns.abs_diff(previous) > 500_000_000;

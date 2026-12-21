@@ -772,6 +772,12 @@ fn snapped_segments(segments: &[Segment]) -> Vec<Segment> {
     snapped
 }
 
+/// A verdict chip is due once the playhead has reached the edge it covers. A
+/// chip whose end is still in the future is not drawn at all.
+fn chip_due(visual_end_ns: u64, position_ns: u64) -> bool {
+    visual_end_ns <= position_ns
+}
+
 /// Sequence length used for the auth head: the learned span, if any.
 fn effective_seq(data: &TimelineData) -> Option<u64> {
     (data.learned_seq_ns > 0).then_some(data.learned_seq_ns)
@@ -830,16 +836,20 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let window_end = position + TRAIL_NS as i64;
     let x_raw = |ns: i64| ((ns - window_start) as f64 / span_ns as f64) * width;
     let x_of = |ns: i64| x_raw(ns).clamp(0.0, width);
+    // The player head is the present: nothing in the future is drawn.
+    let playback_x = x_of(position);
 
     // Both arms of every verdict chip: one at each edge, so a card is tied to
     // the waveform on either side. Neighbours share an edge after snapping, so
-    // the x positions are deduplicated.
+    // the x positions are deduplicated. A chip that is not due yet keeps its
+    // end connector back as well.
     let mut connectors: Vec<f64> = snapped
         .iter()
         .filter(|segment| {
             segment.end_ns as i64 > window_start && (segment.start_ns as i64) < window_end
         })
         .flat_map(|segment| [segment.start_ns, segment.end_ns])
+        .filter(|ns| *ns as i64 <= position)
         .map(|ns| x_of(ns as i64))
         .collect();
     connectors.sort_by(|a, b| a.total_cmp(b));
@@ -869,14 +879,17 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     // A failed stretch keeps a faint red wash behind its bars; the bars
     // themselves already carry the verdict colour. Snapped spans are used so
     // the wash of neighbouring sequences meets instead of leaving a sliver.
+    // The wash stops at the player head like the bars do.
     for segment in &snapped {
         if !segment.tampered
             || segment.end_ns as i64 <= window_start
             || segment.start_ns as i64 >= window_end
+            || segment.start_ns as i64 > position
         {
             continue;
         }
-        let (x1, x2) = (x_raw(segment.start_ns as i64), x_raw(segment.end_ns as i64));
+        let x1 = x_raw(segment.start_ns as i64);
+        let x2 = x_raw(segment.end_ns as i64).min(playback_x);
         cr.set_source_rgba(0.85, 0.27, 0.27, 0.08);
         cr.rectangle(x1, wave_top, (x2 - x1).max(1.0), wave_h);
         let _ = cr.fill();
@@ -889,7 +902,6 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let _ = cr.stroke();
 
     let auth_x = x_of(auth_ns);
-    let playback_x = x_of(position);
     let bucket_px = (data.bar_ns as f64 / span_ns as f64) * width;
     let fill = (1.0 - data.bar_gap).clamp(0.05, 1.0);
     let bar_width = (bucket_px * fill).clamp(1.0, (bucket_px * 0.98).max(1.0));
@@ -996,6 +1008,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         &shown,
         window_start,
         window_end,
+        data.position_ns,
         &data.glows,
         &x_raw,
     );
@@ -1010,6 +1023,7 @@ fn draw_period_chips(
     segments: &[Segment],
     window_start: i64,
     window_end: i64,
+    position_ns: u64,
     glows: &[(u64, Instant)],
     x_of: &impl Fn(i64) -> f64,
 ) {
@@ -1066,6 +1080,13 @@ fn draw_period_chips(
             Some(next) if !segment.verified || next - segment.end_ns < SEQUENCE_GAP_NS => next,
             _ => segment.end_ns,
         };
+        // The verifier runs ahead of the audio the playhead has reached, so a
+        // fresh verdict covers a stretch that has not been heard yet. Defer the
+        // whole chip until its right edge is due: clipping it at the head made
+        // the last chip grow on every redraw.
+        if !chip_due(visual_end, position_ns) {
+            continue;
+        }
         let x2 = x_of(visual_end as i64);
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
 
@@ -1321,8 +1342,8 @@ fn draw_relative_ruler(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bar, Segment, aggregate, bar_half_height, draw_amp, green_end_ns, head_ns, lag_label,
-        push_bar, seq_len, verified_end_ns,
+        Bar, Segment, aggregate, bar_half_height, chip_due, draw_amp, green_end_ns, head_ns,
+        lag_label, push_bar, seq_len, verified_end_ns,
     };
 
     fn segment(start_ns: u64, end_ns: u64) -> Segment {
@@ -1359,6 +1380,15 @@ mod tests {
             ]),
             Some(618_000_000)
         );
+    }
+
+    #[test]
+    fn chip_is_deferred_until_the_playhead_reaches_its_end() {
+        // A verdict that ends ahead of the playhead is not drawn yet.
+        assert!(!chip_due(2_000, 1_999));
+        // It appears exactly when the playhead reaches its right edge.
+        assert!(chip_due(2_000, 2_000));
+        assert!(chip_due(2_000, 3_000));
     }
 
     #[test]

@@ -82,6 +82,22 @@ pub(super) fn handle_event(ui: &PlayerUi, event: PipelineEvent) {
 }
 
 fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
+    // The verifier runs ahead of the audio the playhead has reached. Hold the
+    // verdict until the playhead gets to its end, so a chip never covers a
+    // stretch the listener has not heard yet. The verdict itself still arrives
+    // when the verifier finishes the sequence; only its use is deferred.
+    if let Ok(end_ns) = st.get::<u64>("end-pts")
+        && end_ns > ui.playhead.position_ns()
+    {
+        ui.pending_audio
+            .borrow_mut()
+            .push_back((end_ns, st.clone()));
+        return;
+    }
+    apply_audio(ui, st);
+}
+
+pub(super) fn apply_audio(ui: &PlayerUi, st: &gst::Structure) {
     ui.meta_dirty.set(true);
 
     let status = str_field(st, "mediaauth-status");
