@@ -18,6 +18,10 @@ const REOPEN_STALL: Duration = Duration::from_millis(900);
 /// A parked seek re-parks on the same access unit, so the fallback asks for an
 /// earlier position: one GOP back lands on a different keyframe.
 const FALLBACK_BACK_NS: u64 = 2_000_000_000;
+/// Invalid video verdicts accepted as the unverifiable fragment a seek or a
+/// resume leaves behind, before a full substream verifies. The reported case
+/// produces 2-5 per discontinuity.
+const VIDEO_FRAGMENT_VERDICTS: u8 = 8;
 
 impl PlayerUi {
     /// Watchdog for a pipeline that parked after a seek.
@@ -142,6 +146,7 @@ impl PlayerUi {
 
         if playing {
             self.playhead.touch_level();
+            self.arm_video_fragment();
         }
 
         self.updating_play.set(true);
@@ -158,6 +163,13 @@ impl PlayerUi {
                 gst::warning!(USAC, "state change failed: {err}");
             }
         }
+    }
+
+    /// Start treating invalid video verdicts as the unverifiable fragment a
+    /// discontinuity leaves behind, until a full substream verifies.
+    pub(super) fn arm_video_fragment(&self) {
+        self.video_settled.set(false);
+        self.video_fragment_left.set(VIDEO_FRAGMENT_VERDICTS);
     }
 
     pub(super) fn flush_pending_seek(&self) {
@@ -186,6 +198,7 @@ impl PlayerUi {
     pub(super) fn seek(&self, secs: f64) {
         self.last_seek.set(Instant::now());
         self.playhead.touch_level();
+        self.arm_video_fragment();
         // A seek starts a new pass: tampering has to apply from the landing,
         // not from wherever it was switched on. Without this, seeking back
         // before that point played untampered audio with the switch still on.
@@ -294,6 +307,7 @@ impl PlayerUi {
 
     pub(in crate::ui) fn reset_timeline(&self) {
         self.playhead.reset();
+        self.arm_video_fragment();
         self.pending_seek.set(None);
         self.timeline.reset(0);
         self.authenticity.reset();

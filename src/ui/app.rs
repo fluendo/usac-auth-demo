@@ -49,6 +49,13 @@ pub struct PlayerUi {
     pub(super) seek_nudged: Cell<bool>,
     /// Set once the behind-the-target fallback was tried for this seek.
     pub(super) seek_fallback_used: Cell<bool>,
+    /// Whether a full video substream has verified since the last
+    /// discontinuity. Until it has, an `invalid` DSC verdict belongs to the
+    /// fragment the seek or resume left behind, not to the file.
+    pub(super) video_settled: Cell<bool>,
+    /// Invalid fragment verdicts still accepted as unverifiable for this
+    /// discontinuity; bounds the suppression if a stream never verifies.
+    pub(super) video_fragment_left: Cell<u8>,
     /// A seek to apply once the rebuilt pipeline is playing again.
     pub(super) resume_seek: Cell<Option<f64>>,
     updating_seek: Cell<bool>,
@@ -170,6 +177,8 @@ pub fn run(app: &gtk::Application, args: &Args, control: Control, state: PlayerS
         last_seek_target: Cell::new(None),
         seek_nudged: Cell::new(false),
         seek_fallback_used: Cell::new(false),
+        video_settled: Cell::new(false),
+        video_fragment_left: Cell::new(0),
         resume_seek: Cell::new(None),
         updating_seek: Cell::new(false),
         updating_play: Cell::new(false),

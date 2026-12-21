@@ -172,21 +172,46 @@ fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
 
 fn update_video(ui: &PlayerUi, st: &gst::Structure) {
     ui.meta_dirty.set(true);
+    let status = str_field(st, "dsc-status");
+    let c2pa_status = str_field(st, "c2pa-status");
+    let verified = matches!(status.as_str(), "valid" | "ok");
+    if verified {
+        ui.video_settled.set(true);
+    }
+    // A keyframe seek or a resume lands in the middle of a DSC substream. The
+    // verifier cannot cover that fragment with its signature, so an `invalid`
+    // verdict here is not a verdict on the file: audio already reports its
+    // fragment as unverifiable, and the video card must not turn red for it.
+    let invalid = matches!(status.as_str(), "invalid" | "bad" | "fail");
+    if invalid
+        && matches!(c2pa_status.as_str(), "valid" | "ok")
+        && !ui.video_settled.get()
+        && ui.video_fragment_left.get() > 0
+    {
+        ui.video_fragment_left
+            .set(ui.video_fragment_left.get() - 1);
+        gst::debug!(
+            USAC,
+            "video fragment after a discontinuity is unverifiable, not invalid"
+        );
+        return;
+    }
+
     gst::info!(
         AUTH,
         "segment stream=video dsc={} c2pa={} cert={} error={}",
-        st.get::<String>("dsc-status").unwrap_or_default(),
-        st.get::<String>("c2pa-status").unwrap_or_default(),
-        st.get::<String>("certificate-status").unwrap_or_default(),
-        st.get::<String>("error").unwrap_or_default()
+        status,
+        c2pa_status,
+        str_field(st, "certificate-status"),
+        str_field(st, "error")
     );
     let uid = first_field(st, &["content-uuid", "content-uid"]);
     if !uid.is_empty() {
         ui.authenticity.show_video_uid(&uid);
     }
     ui.authenticity.show_video_result(
-        &str_field(st, "dsc-status"),
-        &str_field(st, "c2pa-status"),
+        &status,
+        &c2pa_status,
         &str_field(st, "certificate-status"),
         &str_field(st, "error"),
     );
