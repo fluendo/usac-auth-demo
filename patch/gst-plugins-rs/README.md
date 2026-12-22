@@ -22,5 +22,7 @@ fails at that step instead of shipping unpatched code.
 - `30-verifier-no-auth-span.patch` — the "no authentication sequence open"
   result (the fragment a keyframe seek leaves behind) now carries the PTS of the
   access unit as `start-pts`, and reports `mediaauth-status=unverifiable`
-  instead of `invalid`. The app can then draw the fragment with the verifier's
-  own span instead of deriving it from the seek landing.
+  instead of `invalid` for that fragment. A stream whose codec configuration
+  declares no extension at all still reports `invalid`, because that is a file
+  without authentication, not a fragment. The app can then draw the fragment
+  with the verifier's own span instead of deriving it from the seek landing.
