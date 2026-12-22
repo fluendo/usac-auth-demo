@@ -1,0 +1,66 @@
+diff --git a/audio/audiomediaauth/src/verifier/imp.rs b/audio/audiomediaauth/src/verifier/imp.rs
+index 8980c2e..21d1bc2 100644
+--- a/audio/audiomediaauth/src/verifier/imp.rs
++++ b/audio/audiomediaauth/src/verifier/imp.rs
+@@ -681,24 +681,36 @@ impl AudioMediaauthVerifier {
+             Err(err) => {
+                 let error = format!("malformed authentication extension: {err}");
+                 gst::warning!(CAT, imp = self, "{error}");
+-                if let Some(mut sequence) = state.sequence.take() {
+-                    sequence.invalid_reason = Some(error);
+-                    self.finish_sequence(state, sequence)?;
++                // Keep the sequence open: it ends where the next sequence
++                // starts (or at EOS), not where parsing gave up. Reporting it
++                // here made a failed sequence look shorter than it is.
++                if let Some(sequence) = state.sequence.as_mut() {
++                    if sequence.invalid_reason.is_none() {
++                        sequence.invalid_reason = Some(error);
++                    }
++                    if pts.is_some() {
++                        sequence.end_pts = pts;
++                    }
+                 } else {
+                     self.post_no_auth_result(&error);
+-                }
+-                if self.settings.lock().unwrap().fail_on_verification_error {
+-                    return Err(gst::FlowError::Error);
++                    if self.settings.lock().unwrap().fail_on_verification_error {
++                        return Err(gst::FlowError::Error);
++                    }
+                 }
+                 return Ok(gst::FlowSuccess::Ok);
+             }
+         };
+ 
+         let Some(parsed) = parsed else {
+-            if state.sequence.is_some() {
+-                let mut sequence = state.sequence.take().unwrap();
+-                sequence.invalid_reason = Some("missing authentication extension".to_string());
+-                self.finish_sequence(state, sequence)?;
++            if let Some(sequence) = state.sequence.as_mut() {
++                // Same as above: the missing extension is a failure of this
++                // sequence, whose end is only known at the next one.
++                if sequence.invalid_reason.is_none() {
++                    sequence.invalid_reason = Some("missing authentication extension".to_string());
++                }
++                if pts.is_some() {
++                    sequence.end_pts = pts;
++                }
+             } else if !state.missing_reported {
+                 state.missing_reported = true;
+                 self.post_no_auth_result("missing authentication extension");
+@@ -713,8 +725,12 @@ impl AudioMediaauthVerifier {
+         if let Some(config) = parsed.extension.config() {
+             if state.sequence.is_some() {
+                 let mut sequence = state.sequence.take().unwrap();
+-                sequence.invalid_reason =
+-                    Some("new authentication sequence started before its signature".to_string());
++                // Keep the reason a failed sequence already carries.
++                if sequence.invalid_reason.is_none() {
++                    sequence.invalid_reason = Some(
++                        "new authentication sequence started before its signature".to_string(),
++                    );
++                }
+                 self.finish_sequence(state, sequence)?;
+             }
+ 
