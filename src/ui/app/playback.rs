@@ -18,6 +18,9 @@ const REOPEN_STALL: Duration = Duration::from_millis(900);
 /// A parked seek re-parks on the same access unit, so the fallback asks for an
 /// earlier position: one GOP back lands on a different keyframe.
 const FALLBACK_BACK_NS: u64 = 2_000_000_000;
+/// Silence tolerated in the file's tail, where EOS is expected instead of
+/// levels. Bounds the wait in case EOS never arrives.
+const TAIL_GRACE: Duration = Duration::from_millis(3000);
 /// Invalid video verdicts accepted as the unverifiable fragment a seek or a
 /// resume leaves behind, before a full substream verifies. The reported case
 /// produces 2-5 per discontinuity.
@@ -45,6 +48,15 @@ impl PlayerUi {
             );
         }
         if !playing || !seen || !stalled {
+            return;
+        }
+        // The tail of the file has no complete sequence: the verifier holds it
+        // and EOS is only posted once the branch drains, so the last stretch
+        // looks like a dead pipeline. Let it end instead of seeking backwards,
+        // but not for ever if EOS never comes.
+        let duration = self.playhead.duration_ns();
+        let tail = duration > 0 && self.playhead.position_ns() + FALLBACK_BACK_NS >= duration;
+        if tail && self.playhead.last_level_age_ms() < TAIL_GRACE.as_millis() as u64 {
             return;
         }
         // A flush seek can park the pipeline in PAUSED with the seek target still
