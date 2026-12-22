@@ -79,6 +79,8 @@ struct TimelineData {
     /// sequence start, which never gets a verdict of its own. Survives the
     /// reset that the landing triggers.
     orphan_pending: bool,
+    /// Start the verifier reported for that fragment, when it carries one.
+    orphan_start_ns: Option<u64>,
 }
 
 pub struct TamperControl {
@@ -308,6 +310,7 @@ impl Timeline {
             glows: Vec::new(),
             learned_seq_ns: 0,
             orphan_pending: false,
+            orphan_start_ns: None,
         }));
 
         let area = gtk::DrawingArea::new();
@@ -489,28 +492,39 @@ impl Timeline {
         };
         {
             let mut data = self.data.borrow_mut();
-            // The fragment carries no verdict: draw it as a failed sequence from
-            // the landing to where this one starts. It must not teach the width.
+            // The fragment carries no verdict: draw it as unverifiable from the
+            // span the verifier reported, or from the landing when an older
+            // verifier did not carry one. It must not teach the width.
             if std::mem::take(&mut data.orphan_pending) {
-                let (from, to) = (data.pass_start_ns, start_ns);
-                gst::debug!(
-                    USAC,
-                    "orphan fragment {}..{} ms (pass start {} ms)",
-                    from / 1_000_000,
-                    to / 1_000_000,
-                    data.pass_start_ns / 1_000_000
-                );
-                if to > from {
-                    data.segments.push(Segment {
-                        start_ns: from,
-                        end_ns: to,
-                        verified: false,
-                        tampered: true,
-                        unverifiable: true,
-                    });
-                    data.segments.sort_by_key(|segment| segment.start_ns);
-                    data.segment_total += 1;
-                    data.last_tampered = Some((from, to));
+                let start = data.orphan_start_ns.take();
+                match orphan_span(start, data.pass_start_ns, start_ns) {
+                    Some((from, to)) => {
+                        gst::debug!(
+                            USAC,
+                            "orphan fragment {}..{} ms (verifier start {} ms, pass start {} ms)",
+                            from / 1_000_000,
+                            to / 1_000_000,
+                            start.unwrap_or(0) / 1_000_000,
+                            data.pass_start_ns / 1_000_000
+                        );
+                        data.segments.push(Segment {
+                            start_ns: from,
+                            end_ns: to,
+                            verified: false,
+                            tampered: true,
+                            unverifiable: true,
+                        });
+                        data.segments.sort_by_key(|segment| segment.start_ns);
+                        data.segment_total += 1;
+                        data.last_tampered = Some((from, to));
+                    }
+                    None => gst::debug!(
+                        USAC,
+                        "orphan fragment empty (verifier start {} ms, pass start {} ms, next {} ms)",
+                        start.unwrap_or(0) / 1_000_000,
+                        data.pass_start_ns / 1_000_000,
+                        start_ns / 1_000_000
+                    ),
                 }
             }
             if data.segments.iter().any(|existing| {
@@ -536,14 +550,19 @@ impl Timeline {
     }
 
     /// The verifier saw access units with no sequence open: remember that the
-    /// stretch before the next verdict has no verdict of its own.
-    pub fn note_orphan(&self) {
-        self.data.borrow_mut().orphan_pending = true;
+    /// stretch before the next verdict has no verdict of its own. `start_ns`
+    /// is the span start the verifier reported, when it carries one.
+    pub fn note_orphan(&self, start_ns: Option<u64>) {
+        let mut data = self.data.borrow_mut();
+        data.orphan_pending = true;
+        data.orphan_start_ns = start_ns;
     }
 
     /// A new seek starts: any fragment noticed by the previous one is stale.
     pub fn seek_started(&self) {
-        self.data.borrow_mut().orphan_pending = false;
+        let mut data = self.data.borrow_mut();
+        data.orphan_pending = false;
+        data.orphan_start_ns = None;
     }
 
     fn insert_segment(data: &mut TimelineData, segment: Segment) {
@@ -770,6 +789,18 @@ fn snapped_segments(segments: &[Segment]) -> Vec<Segment> {
         }
     }
     snapped
+}
+
+/// The fragment the verifier reports with no sequence open runs from the span
+/// start it carries, or from the pass start when an older verifier does not
+/// carry one, to where the next verdict starts.
+fn orphan_span(
+    orphan_start_ns: Option<u64>,
+    pass_start_ns: u64,
+    next_start_ns: u64,
+) -> Option<(u64, u64)> {
+    let from = orphan_start_ns.unwrap_or(pass_start_ns);
+    (next_start_ns > from).then_some((from, next_start_ns))
 }
 
 /// A verdict chip is due once the playhead has reached the edge it covers. A
@@ -1343,7 +1374,7 @@ fn draw_relative_ruler(
 mod tests {
     use super::{
         Bar, Segment, aggregate, bar_half_height, chip_due, draw_amp, green_end_ns, head_ns,
-        lag_label, push_bar, seq_len, verified_end_ns,
+        lag_label, orphan_span, push_bar, seq_len, verified_end_ns,
     };
 
     fn segment(start_ns: u64, end_ns: u64) -> Segment {
@@ -1380,6 +1411,22 @@ mod tests {
             ]),
             Some(618_000_000)
         );
+    }
+
+    #[test]
+    fn orphan_span_prefers_the_verifier_start() {
+        // The verifier's start is authoritative even when the pass landed later.
+        assert_eq!(
+            orphan_span(Some(21_994_000_000), 22_000_000_000, 23_040_000_000),
+            Some((21_994_000_000, 23_040_000_000))
+        );
+        // Older verifiers carry no span: fall back to the pass start.
+        assert_eq!(
+            orphan_span(None, 22_000_000_000, 23_040_000_000),
+            Some((22_000_000_000, 23_040_000_000))
+        );
+        // Empty fragments are not drawn.
+        assert_eq!(orphan_span(Some(5), 0, 5), None);
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub(super) fn apply_audio(ui: &PlayerUi, st: &gst::Structure) {
     let c2pa_status = str_field(st, "c2pa-status");
     let verified = matches!(status.as_str(), "valid" | "ok");
     let invalid = matches!(status.as_str(), "invalid" | "bad" | "fail");
+    let unverifiable = matches!(status.as_str(), "unverifiable" | "no-auth");
     // A failed USAC signature is tampering when the C2PA side does not
     // explain the failure (no manifest, or the media hash mismatches).
     let tampered = invalid
@@ -112,15 +113,32 @@ pub(super) fn apply_audio(ui: &PlayerUi, st: &gst::Structure) {
             "valid" | "not-present" | "c2pa-valid-hash-mismatch"
         );
 
-    // The verifier reports access units with no sequence open; it has no span
-    // for them, which is exactly the fragment a keyframe seek leaves behind.
-    if invalid && st.get::<u64>("start-pts").is_err() {
+    // The verifier reports access units with no sequence open: the fragment a
+    // keyframe seek leaves behind. The patched verifier reports its start-pts
+    // and a status of its own; an older one only flags it invalid without a
+    // span, so fall back to the pass start.
+    if unverifiable {
+        let start = st.get::<u64>("start-pts").ok();
         gst::debug!(
             USAC,
-            "orphan notice at playhead {} ms",
+            "orphan notice at {} ms{}",
+            start
+                .map(|ns| ns / 1_000_000)
+                .unwrap_or_else(|| ui.playhead.position_ns() / 1_000_000),
+            if start.is_some() {
+                ""
+            } else {
+                " (no span, using the pass start)"
+            }
+        );
+        ui.timeline.note_orphan(start);
+    } else if invalid && st.get::<u64>("start-pts").is_err() {
+        gst::debug!(
+            USAC,
+            "orphan notice at playhead {} ms (no span, using the pass start)",
             ui.playhead.position_ns() / 1_000_000
         );
-        ui.timeline.note_orphan();
+        ui.timeline.note_orphan(None);
     }
 
     let mut note = String::new();

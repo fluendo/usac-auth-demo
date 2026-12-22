@@ -1,0 +1,90 @@
+diff --git a/audio/audiomediaauth/src/verifier/imp.rs b/audio/audiomediaauth/src/verifier/imp.rs
+index 21d1bc2..22e74fe 100644
+--- a/audio/audiomediaauth/src/verifier/imp.rs
++++ b/audio/audiomediaauth/src/verifier/imp.rs
+@@ -378,24 +378,31 @@ impl AudioMediaauthVerifier {
+             .post_message(gst::message::Element::new(structure));
+     }
+ 
+-    fn post_no_auth_result(&self, error: &str) {
+-        let structure = gst::Structure::builder("audiomediaauth-verification-result")
++    fn post_no_auth_result(&self, error: &str, pts: Option<gst::ClockTime>) {
++        let mut structure = gst::Structure::builder("audiomediaauth-verification-result")
+             .field("verified", false)
+-            .field("error", error)
+-            .build();
++            .field("error", error);
++        if let Some(pts) = pts {
++            structure = structure.field("start-pts", pts.nseconds());
++        }
+         let _ = self
+             .obj()
+-            .post_message(gst::message::Element::new(structure));
++            .post_message(gst::message::Element::new(structure.build()));
+ 
+-        let structure = gst::Structure::builder("audiomediaauth-c2pa-verification-result")
+-            .field("mediaauth-status", "invalid")
++        // This AU has no authentication sequence open. Report the span start
++        // and a status of its own: the app must label the stretch as
++        // unverifiable, not as a failed signature.
++        let mut structure = gst::Structure::builder("audiomediaauth-c2pa-verification-result")
++            .field("mediaauth-status", "unverifiable")
+             .field("c2pa-status", "not-present")
+             .field("auth-source-uri", "")
+-            .field("error", error)
+-            .build();
++            .field("error", error);
++        if let Some(pts) = pts {
++            structure = structure.field("start-pts", pts.nseconds());
++        }
+         let _ = self
+             .obj()
+-            .post_message(gst::message::Element::new(structure));
++            .post_message(gst::message::Element::new(structure.build()));
+     }
+ 
+     fn post_c2pa_result(
+@@ -658,6 +665,7 @@ impl AudioMediaauthVerifier {
+                 state.missing_reported = true;
+                 self.post_no_auth_result(
+                     "codec configuration does not declare the authentication extension",
++                    pts,
+                 );
+                 let settings = self.settings.lock().unwrap().clone();
+                 if settings.fail_on_verification_error {
+@@ -692,7 +700,7 @@ impl AudioMediaauthVerifier {
+                         sequence.end_pts = pts;
+                     }
+                 } else {
+-                    self.post_no_auth_result(&error);
++                    self.post_no_auth_result(&error, pts);
+                     if self.settings.lock().unwrap().fail_on_verification_error {
+                         return Err(gst::FlowError::Error);
+                     }
+@@ -713,7 +721,7 @@ impl AudioMediaauthVerifier {
+                 }
+             } else if !state.missing_reported {
+                 state.missing_reported = true;
+-                self.post_no_auth_result("missing authentication extension");
++                self.post_no_auth_result("missing authentication extension", pts);
+                 let settings = self.settings.lock().unwrap().clone();
+                 if settings.fail_on_verification_error {
+                     return Err(gst::FlowError::Error);
+@@ -751,7 +759,7 @@ impl AudioMediaauthVerifier {
+         let Some(sequence) = state.sequence.as_mut() else {
+             if !state.missing_reported {
+                 state.missing_reported = true;
+-                self.post_no_auth_result("missing authentication extension");
++                self.post_no_auth_result("missing authentication extension", pts);
+             }
+             let settings = self.settings.lock().unwrap().clone();
+             if settings.fail_on_verification_error {
+@@ -850,7 +858,7 @@ impl AudioMediaauthVerifier {
+ 
+             if !state.missing_reported {
+                 state.missing_reported = true;
+-                self.post_no_auth_result("missing authentication extension");
++                self.post_no_auth_result("missing authentication extension", pts);
+                 let settings = self.settings.lock().unwrap().clone();
+                 if settings.fail_on_verification_error {
+                     return Err(gst::FlowError::Error);
