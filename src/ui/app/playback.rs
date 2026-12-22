@@ -18,6 +18,13 @@ const REOPEN_STALL: Duration = Duration::from_millis(900);
 /// A parked seek re-parks on the same access unit, so the fallback asks for an
 /// earlier position: one GOP back lands on a different keyframe.
 const FALLBACK_BACK_NS: u64 = 2_000_000_000;
+/// Silence tolerated in the file's tail, where EOS is expected instead of
+/// levels. Bounds the wait in case EOS never arrives.
+const TAIL_GRACE: Duration = Duration::from_millis(3000);
+/// Invalid video verdicts accepted as the unverifiable fragment a seek or a
+/// resume leaves behind, before a full substream verifies. The reported case
+/// produces 2-5 per discontinuity.
+const VIDEO_FRAGMENT_VERDICTS: u8 = 8;
 
 impl PlayerUi {
     /// Watchdog for a pipeline that parked after a seek.
@@ -41,6 +48,15 @@ impl PlayerUi {
             );
         }
         if !playing || !seen || !stalled {
+            return;
+        }
+        // The tail of the file has no complete sequence: the verifier holds it
+        // and EOS is only posted once the branch drains, so the last stretch
+        // looks like a dead pipeline. Let it end instead of seeking backwards,
+        // but not for ever if EOS never comes.
+        let duration = self.playhead.duration_ns();
+        let tail = duration > 0 && self.playhead.position_ns() + FALLBACK_BACK_NS >= duration;
+        if tail && self.playhead.last_level_age_ms() < TAIL_GRACE.as_millis() as u64 {
             return;
         }
         // A flush seek can park the pipeline in PAUSED with the seek target still
@@ -140,6 +156,11 @@ impl PlayerUi {
             .unwrap_or_else(|| self.playhead.position_ns());
         self.playhead.set_position(position);
 
+        if playing {
+            self.playhead.touch_level();
+            self.arm_video_fragment();
+        }
+
         self.updating_play.set(true);
         self.player.set_playing(playing);
         self.updating_play.set(false);
@@ -154,6 +175,13 @@ impl PlayerUi {
                 gst::warning!(USAC, "state change failed: {err}");
             }
         }
+    }
+
+    /// Start treating invalid video verdicts as the unverifiable fragment a
+    /// discontinuity leaves behind, until a full substream verifies.
+    pub(super) fn arm_video_fragment(&self) {
+        self.video_settled.set(false);
+        self.video_fragment_left.set(VIDEO_FRAGMENT_VERDICTS);
     }
 
     pub(super) fn flush_pending_seek(&self) {
@@ -182,6 +210,10 @@ impl PlayerUi {
     pub(super) fn seek(&self, secs: f64) {
         self.last_seek.set(Instant::now());
         self.playhead.touch_level();
+        self.arm_video_fragment();
+        // Verdicts still waiting for the playhead belong to the pass this seek
+        // replaces.
+        self.pending_audio.borrow_mut().clear();
         // A seek starts a new pass: tampering has to apply from the landing,
         // not from wherever it was switched on. Without this, seeking back
         // before that point played untampered audio with the switch still on.
@@ -290,6 +322,8 @@ impl PlayerUi {
 
     pub(in crate::ui) fn reset_timeline(&self) {
         self.playhead.reset();
+        self.arm_video_fragment();
+        self.pending_audio.borrow_mut().clear();
         self.pending_seek.set(None);
         self.timeline.reset(0);
         self.authenticity.reset();
@@ -311,9 +345,29 @@ impl PlayerUi {
         self.meta_dirty.set(true);
     }
 
+    /// Apply the audio verdicts whose end the playhead has just reached.
+    pub(super) fn drain_audio_verdicts(&self, position_ns: u64) {
+        loop {
+            let due = {
+                let mut pending = self.pending_audio.borrow_mut();
+                match pending.front() {
+                    Some((end_ns, _)) if *end_ns <= position_ns => pending.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some((_, structure)) = due else {
+                break;
+            };
+            crate::ui::gst_events::apply_audio(self, &structure);
+        }
+    }
+
     pub(super) fn update_position(&self, position_ns: u64) {
         let previous = self.playhead.advance_position(position_ns);
         self.timeline.set_position(position_ns);
+        // Apply the verdicts the verifier produced early now that the playhead
+        // has reached them.
+        self.drain_audio_verdicts(position_ns);
 
         // Text and slider do not need frame rate; heads still do.
         let jump = position_ns.abs_diff(previous) > 500_000_000;

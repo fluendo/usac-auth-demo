@@ -79,6 +79,8 @@ struct TimelineData {
     /// sequence start, which never gets a verdict of its own. Survives the
     /// reset that the landing triggers.
     orphan_pending: bool,
+    /// Start the verifier reported for that fragment, when it carries one.
+    orphan_start_ns: Option<u64>,
 }
 
 pub struct TamperControl {
@@ -308,6 +310,7 @@ impl Timeline {
             glows: Vec::new(),
             learned_seq_ns: 0,
             orphan_pending: false,
+            orphan_start_ns: None,
         }));
 
         let area = gtk::DrawingArea::new();
@@ -489,28 +492,39 @@ impl Timeline {
         };
         {
             let mut data = self.data.borrow_mut();
-            // The fragment carries no verdict: draw it as a failed sequence from
-            // the landing to where this one starts. It must not teach the width.
+            // The fragment carries no verdict: draw it as unverifiable from the
+            // span the verifier reported, or from the landing when an older
+            // verifier did not carry one. It must not teach the width.
             if std::mem::take(&mut data.orphan_pending) {
-                let (from, to) = (data.pass_start_ns, start_ns);
-                gst::debug!(
-                    USAC,
-                    "orphan fragment {}..{} ms (pass start {} ms)",
-                    from / 1_000_000,
-                    to / 1_000_000,
-                    data.pass_start_ns / 1_000_000
-                );
-                if to > from {
-                    data.segments.push(Segment {
-                        start_ns: from,
-                        end_ns: to,
-                        verified: false,
-                        tampered: true,
-                        unverifiable: true,
-                    });
-                    data.segments.sort_by_key(|segment| segment.start_ns);
-                    data.segment_total += 1;
-                    data.last_tampered = Some((from, to));
+                let start = data.orphan_start_ns.take();
+                match orphan_span(start, data.pass_start_ns, start_ns) {
+                    Some((from, to)) => {
+                        gst::debug!(
+                            USAC,
+                            "orphan fragment {}..{} ms (verifier start {} ms, pass start {} ms)",
+                            from / 1_000_000,
+                            to / 1_000_000,
+                            start.unwrap_or(0) / 1_000_000,
+                            data.pass_start_ns / 1_000_000
+                        );
+                        data.segments.push(Segment {
+                            start_ns: from,
+                            end_ns: to,
+                            verified: false,
+                            tampered: true,
+                            unverifiable: true,
+                        });
+                        data.segments.sort_by_key(|segment| segment.start_ns);
+                        data.segment_total += 1;
+                        data.last_tampered = Some((from, to));
+                    }
+                    None => gst::debug!(
+                        USAC,
+                        "orphan fragment empty (verifier start {} ms, pass start {} ms, next {} ms)",
+                        start.unwrap_or(0) / 1_000_000,
+                        data.pass_start_ns / 1_000_000,
+                        start_ns / 1_000_000
+                    ),
                 }
             }
             if data.segments.iter().any(|existing| {
@@ -536,14 +550,19 @@ impl Timeline {
     }
 
     /// The verifier saw access units with no sequence open: remember that the
-    /// stretch before the next verdict has no verdict of its own.
-    pub fn note_orphan(&self) {
-        self.data.borrow_mut().orphan_pending = true;
+    /// stretch before the next verdict has no verdict of its own. `start_ns`
+    /// is the span start the verifier reported, when it carries one.
+    pub fn note_orphan(&self, start_ns: Option<u64>) {
+        let mut data = self.data.borrow_mut();
+        data.orphan_pending = true;
+        data.orphan_start_ns = start_ns;
     }
 
     /// A new seek starts: any fragment noticed by the previous one is stale.
     pub fn seek_started(&self) {
-        self.data.borrow_mut().orphan_pending = false;
+        let mut data = self.data.borrow_mut();
+        data.orphan_pending = false;
+        data.orphan_start_ns = None;
     }
 
     fn insert_segment(data: &mut TimelineData, segment: Segment) {
@@ -772,6 +791,24 @@ fn snapped_segments(segments: &[Segment]) -> Vec<Segment> {
     snapped
 }
 
+/// The fragment the verifier reports with no sequence open runs from the span
+/// start it carries, or from the pass start when an older verifier does not
+/// carry one, to where the next verdict starts.
+fn orphan_span(
+    orphan_start_ns: Option<u64>,
+    pass_start_ns: u64,
+    next_start_ns: u64,
+) -> Option<(u64, u64)> {
+    let from = orphan_start_ns.unwrap_or(pass_start_ns);
+    (next_start_ns > from).then_some((from, next_start_ns))
+}
+
+/// A verdict chip is due once the playhead has reached the edge it covers. A
+/// chip whose end is still in the future is not drawn at all.
+fn chip_due(visual_end_ns: u64, position_ns: u64) -> bool {
+    visual_end_ns <= position_ns
+}
+
 /// Sequence length used for the auth head: the learned span, if any.
 fn effective_seq(data: &TimelineData) -> Option<u64> {
     (data.learned_seq_ns > 0).then_some(data.learned_seq_ns)
@@ -830,16 +867,20 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let window_end = position + TRAIL_NS as i64;
     let x_raw = |ns: i64| ((ns - window_start) as f64 / span_ns as f64) * width;
     let x_of = |ns: i64| x_raw(ns).clamp(0.0, width);
+    // The player head is the present: nothing in the future is drawn.
+    let playback_x = x_of(position);
 
     // Both arms of every verdict chip: one at each edge, so a card is tied to
     // the waveform on either side. Neighbours share an edge after snapping, so
-    // the x positions are deduplicated.
+    // the x positions are deduplicated. A chip that is not due yet keeps its
+    // end connector back as well.
     let mut connectors: Vec<f64> = snapped
         .iter()
         .filter(|segment| {
             segment.end_ns as i64 > window_start && (segment.start_ns as i64) < window_end
         })
         .flat_map(|segment| [segment.start_ns, segment.end_ns])
+        .filter(|ns| *ns as i64 <= position)
         .map(|ns| x_of(ns as i64))
         .collect();
     connectors.sort_by(|a, b| a.total_cmp(b));
@@ -869,14 +910,17 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     // A failed stretch keeps a faint red wash behind its bars; the bars
     // themselves already carry the verdict colour. Snapped spans are used so
     // the wash of neighbouring sequences meets instead of leaving a sliver.
+    // The wash stops at the player head like the bars do.
     for segment in &snapped {
         if !segment.tampered
             || segment.end_ns as i64 <= window_start
             || segment.start_ns as i64 >= window_end
+            || segment.start_ns as i64 > position
         {
             continue;
         }
-        let (x1, x2) = (x_raw(segment.start_ns as i64), x_raw(segment.end_ns as i64));
+        let x1 = x_raw(segment.start_ns as i64);
+        let x2 = x_raw(segment.end_ns as i64).min(playback_x);
         cr.set_source_rgba(0.85, 0.27, 0.27, 0.08);
         cr.rectangle(x1, wave_top, (x2 - x1).max(1.0), wave_h);
         let _ = cr.fill();
@@ -889,7 +933,6 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
     let _ = cr.stroke();
 
     let auth_x = x_of(auth_ns);
-    let playback_x = x_of(position);
     let bucket_px = (data.bar_ns as f64 / span_ns as f64) * width;
     let fill = (1.0 - data.bar_gap).clamp(0.05, 1.0);
     let bar_width = (bucket_px * fill).clamp(1.0, (bucket_px * 0.98).max(1.0));
@@ -996,6 +1039,7 @@ fn draw(cr: &Context, width: i32, height: i32, data: &Rc<RefCell<TimelineData>>)
         &shown,
         window_start,
         window_end,
+        data.position_ns,
         &data.glows,
         &x_raw,
     );
@@ -1010,6 +1054,7 @@ fn draw_period_chips(
     segments: &[Segment],
     window_start: i64,
     window_end: i64,
+    position_ns: u64,
     glows: &[(u64, Instant)],
     x_of: &impl Fn(i64) -> f64,
 ) {
@@ -1066,6 +1111,13 @@ fn draw_period_chips(
             Some(next) if !segment.verified || next - segment.end_ns < SEQUENCE_GAP_NS => next,
             _ => segment.end_ns,
         };
+        // The verifier runs ahead of the audio the playhead has reached, so a
+        // fresh verdict covers a stretch that has not been heard yet. Defer the
+        // whole chip until its right edge is due: clipping it at the head made
+        // the last chip grow on every redraw.
+        if !chip_due(visual_end, position_ns) {
+            continue;
+        }
         let x2 = x_of(visual_end as i64);
         let (x1, x2) = if x2 < x1 { (x2, x1) } else { (x1, x2) };
 
@@ -1321,8 +1373,8 @@ fn draw_relative_ruler(
 #[cfg(test)]
 mod tests {
     use super::{
-        Bar, Segment, aggregate, bar_half_height, draw_amp, green_end_ns, head_ns, lag_label,
-        push_bar, seq_len, verified_end_ns,
+        Bar, Segment, aggregate, bar_half_height, chip_due, draw_amp, green_end_ns, head_ns,
+        lag_label, orphan_span, push_bar, seq_len, verified_end_ns,
     };
 
     fn segment(start_ns: u64, end_ns: u64) -> Segment {
@@ -1359,6 +1411,31 @@ mod tests {
             ]),
             Some(618_000_000)
         );
+    }
+
+    #[test]
+    fn orphan_span_prefers_the_verifier_start() {
+        // The verifier's start is authoritative even when the pass landed later.
+        assert_eq!(
+            orphan_span(Some(21_994_000_000), 22_000_000_000, 23_040_000_000),
+            Some((21_994_000_000, 23_040_000_000))
+        );
+        // Older verifiers carry no span: fall back to the pass start.
+        assert_eq!(
+            orphan_span(None, 22_000_000_000, 23_040_000_000),
+            Some((22_000_000_000, 23_040_000_000))
+        );
+        // Empty fragments are not drawn.
+        assert_eq!(orphan_span(Some(5), 0, 5), None);
+    }
+
+    #[test]
+    fn chip_is_deferred_until_the_playhead_reaches_its_end() {
+        // A verdict that ends ahead of the playhead is not drawn yet.
+        assert!(!chip_due(2_000, 1_999));
+        // It appears exactly when the playhead reaches its right edge.
+        assert!(chip_due(2_000, 2_000));
+        assert!(chip_due(2_000, 3_000));
     }
 
     #[test]

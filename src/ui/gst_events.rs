@@ -82,12 +82,29 @@ pub(super) fn handle_event(ui: &PlayerUi, event: PipelineEvent) {
 }
 
 fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
+    // The verifier runs ahead of the audio the playhead has reached. Hold the
+    // verdict until the playhead gets to its end, so a chip never covers a
+    // stretch the listener has not heard yet. The verdict itself still arrives
+    // when the verifier finishes the sequence; only its use is deferred.
+    if let Ok(end_ns) = st.get::<u64>("end-pts")
+        && end_ns > ui.playhead.position_ns()
+    {
+        ui.pending_audio
+            .borrow_mut()
+            .push_back((end_ns, st.clone()));
+        return;
+    }
+    apply_audio(ui, st);
+}
+
+pub(super) fn apply_audio(ui: &PlayerUi, st: &gst::Structure) {
     ui.meta_dirty.set(true);
 
     let status = str_field(st, "mediaauth-status");
     let c2pa_status = str_field(st, "c2pa-status");
     let verified = matches!(status.as_str(), "valid" | "ok");
     let invalid = matches!(status.as_str(), "invalid" | "bad" | "fail");
+    let unverifiable = matches!(status.as_str(), "unverifiable" | "no-auth");
     // A failed USAC signature is tampering when the C2PA side does not
     // explain the failure (no manifest, or the media hash mismatches).
     let tampered = invalid
@@ -96,15 +113,32 @@ fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
             "valid" | "not-present" | "c2pa-valid-hash-mismatch"
         );
 
-    // The verifier reports access units with no sequence open; it has no span
-    // for them, which is exactly the fragment a keyframe seek leaves behind.
-    if invalid && st.get::<u64>("start-pts").is_err() {
+    // The verifier reports access units with no sequence open: the fragment a
+    // keyframe seek leaves behind. The patched verifier reports its start-pts
+    // and a status of its own; an older one only flags it invalid without a
+    // span, so fall back to the pass start.
+    if unverifiable {
+        let start = st.get::<u64>("start-pts").ok();
         gst::debug!(
             USAC,
-            "orphan notice at playhead {} ms",
+            "orphan notice at {} ms{}",
+            start
+                .map(|ns| ns / 1_000_000)
+                .unwrap_or_else(|| ui.playhead.position_ns() / 1_000_000),
+            if start.is_some() {
+                ""
+            } else {
+                " (no span, using the pass start)"
+            }
+        );
+        ui.timeline.note_orphan(start);
+    } else if invalid && st.get::<u64>("start-pts").is_err() {
+        gst::debug!(
+            USAC,
+            "orphan notice at playhead {} ms (no span, using the pass start)",
             ui.playhead.position_ns() / 1_000_000
         );
-        ui.timeline.note_orphan();
+        ui.timeline.note_orphan(None);
     }
 
     let mut note = String::new();
@@ -172,21 +206,46 @@ fn update_audio(ui: &PlayerUi, st: &gst::Structure) {
 
 fn update_video(ui: &PlayerUi, st: &gst::Structure) {
     ui.meta_dirty.set(true);
+    let status = str_field(st, "dsc-status");
+    let c2pa_status = str_field(st, "c2pa-status");
+    let verified = matches!(status.as_str(), "valid" | "ok");
+    if verified {
+        ui.video_settled.set(true);
+    }
+    // A keyframe seek or a resume lands in the middle of a DSC substream. The
+    // verifier cannot cover that fragment with its signature, so an `invalid`
+    // verdict here is not a verdict on the file: audio already reports its
+    // fragment as unverifiable, and the video card must not turn red for it.
+    let invalid = matches!(status.as_str(), "invalid" | "bad" | "fail");
+    if invalid
+        && matches!(c2pa_status.as_str(), "valid" | "ok")
+        && !ui.video_settled.get()
+        && ui.video_fragment_left.get() > 0
+    {
+        ui.video_fragment_left
+            .set(ui.video_fragment_left.get() - 1);
+        gst::debug!(
+            USAC,
+            "video fragment after a discontinuity is unverifiable, not invalid"
+        );
+        return;
+    }
+
     gst::info!(
         AUTH,
         "segment stream=video dsc={} c2pa={} cert={} error={}",
-        st.get::<String>("dsc-status").unwrap_or_default(),
-        st.get::<String>("c2pa-status").unwrap_or_default(),
-        st.get::<String>("certificate-status").unwrap_or_default(),
-        st.get::<String>("error").unwrap_or_default()
+        status,
+        c2pa_status,
+        str_field(st, "certificate-status"),
+        str_field(st, "error")
     );
     let uid = first_field(st, &["content-uuid", "content-uid"]);
     if !uid.is_empty() {
         ui.authenticity.show_video_uid(&uid);
     }
     ui.authenticity.show_video_result(
-        &str_field(st, "dsc-status"),
-        &str_field(st, "c2pa-status"),
+        &status,
+        &c2pa_status,
         &str_field(st, "certificate-status"),
         &str_field(st, "error"),
     );

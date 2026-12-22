@@ -254,10 +254,25 @@ cleanup() {
     return 0
 }
 
+stop_capture() {
+    # gst-launch -e turns SIGINT into EOS, so mp4mux writes the moov atom and
+    # wavenc fixes the RIFF sizes. A plain SIGKILL (what docker escalates to
+    # when the container ignores the signal) leaves both intermediates
+    # unfinalised and the final mp4 unplayable.
+    [ -n "${VD:-}" ] && kill -INT "$VD" 2>/dev/null
+    [ -n "${AD:-}" ] && kill -INT "$AD" 2>/dev/null
+    return 0
+}
+
 wait_streams() {
     status=0
-    wait "$VD" || status=1
-    wait "$AD" || status=1
+    # A trap handler interrupts `wait`; loop until each capture process is
+    # really gone so the EOS is written before encoding starts.
+    for pid in "$VD" "$AD"; do
+        while kill -0 "$pid" 2>/dev/null; do
+            wait "$pid" 2>/dev/null || status=$?
+        done
+    done
     VD=
     AD=
     if [ "$status" -ne 0 ]; then
@@ -295,8 +310,10 @@ capture_streams() {
         ! filesink location="$WORK/audio.wav"            &
     AD=$!
 
-    # Ctrl+C during live capture should end the recordings, not the script.
-    trap '' INT TERM
+    # Ctrl+C during live capture should end the recordings, not skip the
+    # encode/mux stages. In the container the signal reaches the script alone,
+    # so forward it to both gst-launch processes and keep the script alive.
+    trap 'stop_capture' INT TERM
     wait_streams
     trap 'exit 130' INT TERM
 }

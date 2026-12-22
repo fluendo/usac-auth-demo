@@ -230,8 +230,8 @@ impl UidCard {
     }
 }
 
-/// One manifest block: an eyebrow label above its TITLE / SOURCE / SIGNED-BY rows.
-/// The card around it belongs to the provenance section, which holds both streams.
+/// One manifest block: an eyebrow label above its TITLE / SOURCE / SIGNED-BY rows,
+/// in its own card so each stream reads like the status cards above.
 struct ManifestGroup {
     root: gtk::Box,
     title: gtk::Label,
@@ -243,6 +243,7 @@ impl ManifestGroup {
     fn new(eyebrow: &str) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_valign(gtk::Align::Start);
+        root.set_css_classes(&["result-card"]);
 
         let eyebrow = gtk::Label::builder()
             .label(eyebrow)
@@ -318,15 +319,11 @@ impl Authenticity {
         let video_manifest = ManifestGroup::new("VIDEO");
         let audio_manifest = ManifestGroup::new("AUDIO");
 
-        let provenance_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        provenance_card.set_css_classes(&["result-card"]);
-        provenance_card.append(&video_manifest.root);
-        provenance_card.append(&audio_manifest.root);
-
-        let provenance = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let provenance = gtk::Box::new(gtk::Orientation::Vertical, 8);
         provenance.set_valign(gtk::Align::Start);
         provenance.append(&heading_label("PROVENANCE"));
-        provenance.append(&provenance_card);
+        provenance.append(&video_manifest.root);
+        provenance.append(&audio_manifest.root);
 
         // Eyebrow plus the three status cards stay one unit; only the gaps between
         // the units below absorb the pane's extra height.
